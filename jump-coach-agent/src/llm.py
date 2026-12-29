@@ -26,6 +26,10 @@ load_dotenv()
 
 ROLES = ("coach", "planner", "verifier")
 
+# Room for the answer and the model's thinking: a 12-week plan with its thinking is over 20,000 tokens.
+MAX_TOKENS = {"planner": 48000}
+DEFAULT_MAX_TOKENS = 16000
+
 DEFAULT_TIMEOUT_S = 60.0
 # Ollama runs CPU-only on the dev machine; a single turn can take minutes.
 DEFAULT_OLLAMA_TIMEOUT_S = 600.0
@@ -86,9 +90,16 @@ def get_llm(role: str = "coach", model_spec: str | None = None) -> BaseChatModel
         # (into additional_kwargs["reasoning_content"]). Set false for models
         # without thinking support.
         kwargs["reasoning"] = _env_bool("OLLAMA_REASONING", True)
+        # Ollama's default window is a few thousand tokens and it silently drops what doesn't fit.
+        kwargs["num_ctx"] = int(os.getenv("OLLAMA_NUM_CTX") or 32768)
     else:
         kwargs["timeout"] = _env_float("LLM_TIMEOUT_S", DEFAULT_TIMEOUT_S)
         kwargs["max_retries"] = 2
+        kwargs["max_tokens"] = MAX_TOKENS.get(role.lower(), DEFAULT_MAX_TOKENS)
+        if provider == "google_genai":  # Gemini counts its thinking against the limit
+            kwargs["max_tokens"] = max(MAX_TOKENS.values())
+        if provider == "anthropic":  # the SDK refuses a limit this high on a call that waits for the whole answer
+            kwargs["streaming"] = True
 
     return init_chat_model(spec, **kwargs)
 

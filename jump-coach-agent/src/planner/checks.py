@@ -81,11 +81,15 @@ def _session_paths(weeks: list[Week]):
 
 
 def _provenance(candidate, previous, retrieved_ids) -> list[CheckFailure]:
+    # Cites in the saved plan passed this check when it was approved, so a copied session may reuse them
+    # (rolling forward copies sessions); whether they support the new item is the Verifier's job.
+    known = retrieved_ids | (cites_in(previous.model_dump(mode="json")) if previous else set())
     failures = []
     for change in diff_programs(previous, candidate):
-        unknown = sorted(cites_in(change.after) - retrieved_ids)
+        unknown = sorted(cites_in(change.after) - known)
         if unknown:
-            failures.append(_fail("provenance", change.path, f"cites not retrieved this run: {', '.join(unknown)}"))
+            failures.append(_fail("provenance", change.path,
+                                  f"cites neither retrieved this run nor in the saved plan: {', '.join(unknown)}"))
     return failures
 
 

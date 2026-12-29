@@ -11,4 +11,5 @@ data/chunks/
 data/index/
 data/traces/
 data/athlete/checkpoints.sqlite*
+data/athlete/chats.jsonl
 .ipynb_checkpoints/

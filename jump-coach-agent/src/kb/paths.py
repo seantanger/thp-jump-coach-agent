@@ -1,10 +1,9 @@
-"""Locations of the private data, all under $THP_DATA_DIR (never inside this repo)."""
+"""Locations of the data, all under $THP_DATA_DIR (default: the data/ folder of this clone)."""
 
 from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -12,10 +11,7 @@ from dotenv import load_dotenv
 
 def data_dir() -> Path:
     load_dotenv()
-    raw = os.getenv("THP_DATA_DIR")
-    if not raw:
-        sys.exit("Set THP_DATA_DIR (e.g. ~/git/thp-ai/data) in .env or the environment.")
-    return Path(raw).expanduser().resolve()
+    return Path(os.getenv("THP_DATA_DIR") or Path(__file__).parents[3] / "data").expanduser().resolve()
 
 
 def chunks_dir() -> Path:
@@ -45,7 +41,10 @@ def read_jsonl(path: Path) -> list[dict]:
 
 
 def load_chunks(method: str) -> list[dict]:
-    return read_jsonl(chunks_dir() / f"{method}.jsonl")
+    path = chunks_dir() / f"{method}.jsonl"
+    if not path.exists():
+        raise FileNotFoundError(f"no transcript library at {path}: build it first (README, \"Build the library\")")
+    return read_jsonl(path)
 
 
 def traces_dir() -> Path:

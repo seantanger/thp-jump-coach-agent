@@ -101,3 +101,17 @@ def test_profile_changes_merge_dict_fields_so_other_lifts_survive():
     out = apply_profile_changes({"lifts": {"back_squat_lb": 225, "power_clean_lb": 175}, "days_per_week": 4},
                                 {"lifts": {"power_clean_lb": 185}, "days_per_week": 3})
     assert out == {"lifts": {"back_squat_lb": 225, "power_clean_lb": 185}, "days_per_week": 3}
+
+
+def test_profile_jump_fields_default_and_validate():
+    from pydantic import ValidationError
+    from tests.planner_fixtures import profile
+    p = profile(rsi=2.4, squat_jump_in=19.4, methods={"standing_vertical_in": "flight_time"}, jump_style="two_foot")
+    assert profile().rsi is None and profile().methods == {}  # old stored profiles still load
+    assert p.drop_jump_in is None and p.methods["standing_vertical_in"] == "flight_time"
+    for bad in ({"methods": {"rsi": "flight_time"}}, {"birth_year": 1800}):
+        try:
+            profile(**bad)
+        except ValidationError:
+            continue
+        raise AssertionError(bad)

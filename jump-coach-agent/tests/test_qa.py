@@ -108,10 +108,7 @@ RETRIEVED = {"vidAAAAAAAA@95#0": as_result(record("vidAAAAAAAA@95#0")),
 def test_answer_question_checks_against_this_runs_results(fake_search, tmp_path):
     model = ScriptedChatModel(responses=[
         AIMessage("", tool_calls=[search_call("patellar tendinopathy isometrics", 1)]),
-        AIMessage(json.dumps(dict(summary="Restatement", points=[
-            dict(text="Use long isometric holds.", cites=["vidAAAAAAAA@95#0"]),
-            dict(text="Pair with slow loading.", cites=["notRETRIEVE@1#0"])],
-            takeaway=None, safety_note=None, not_covered=False))),
+        AIMessage("Use long isometric holds [vidAAAAAAAA@95#0]. Pair with slow loading [notRETRIEVE@1#0]."),
     ])
     result = answer_question("My knee tendon aches", llm=model, trace_dir=tmp_path)
     assert result["queries"] == ["patellar tendinopathy isometrics"]

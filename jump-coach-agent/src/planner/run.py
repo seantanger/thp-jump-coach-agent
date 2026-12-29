@@ -1,4 +1,4 @@
-"""Start and resume Planner runs: shared by the CLI and the UI. Paused runs live in a SQLite checkpointer."""
+"""Start, look up and decide Planner runs: shared by the chat, the CLI and the UI. Paused runs live in SQLite."""
 
 from __future__ import annotations
 
@@ -7,57 +7,43 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 
 from langchain_core.language_models import BaseChatModel
 from langgraph.types import Command
 
 from src.kb.paths import athlete_dir, traces_dir
-from src.planner.graph import Verify, build_plan_graph, now  # noqa: F401 - now is used by callers
-from src.planner.merge import Change
-from src.planner.templates import TEMPLATE_METHOD
+from src.planner import store
+from src.planner.graph import build_plan_graph
+from src.planner.merge import Change, diff_programs
+from src.planner.schema import PLAN_METHOD, Plan
 from src.tools import retrieval_config, retrieval_settings
 from src.trace import Tracer
 
-RECURSION_LIMIT = 100  # 3 attempts x (12 tool calls + answer) plus context / review / approve steps
-
-Status = Literal["awaiting_approval", "saved", "rejected", "failed", "stale", "needs_profile", "declined"]
+Action = Literal["new", "next_weeks", "change", "reschedule"]
 
 
-def _template_method():
-    """Keep the caller's search mode and k, but read the chunk IDs the templates cite."""
-    return retrieval_settings({**retrieval_config(), "method": TEMPLATE_METHOD})
+def plan_retrieval():
+    """Keep the caller's search mode and k, but read the chunk ids that plans cite."""
+    return retrieval_settings({**retrieval_config(), "method": PLAN_METHOD})
 
 
 @dataclass
 class RunResult:
     thread_id: str
-    status: Status
-    proposal: dict | None = None
+    status: str  # PlanState's status
+    summary: str = ""
     changes: list[Change] = field(default_factory=list)
-    failures: list[dict] = field(default_factory=list)
-    verifier: dict | None = None
-    version: int | None = None
+    failures: list[str] = field(default_factory=list)
+    version: int | None = None  # the saved version, or the one approving would save
     trace: Path | None = None
-
-
-DEFAULT = object()  # "use the real Verifier"; tests switch it off via default_verifier
-
-
-def default_verifier():
-    from src.verifier import make_program_verifier
-    return make_program_verifier()
-
-
-def _verifier(verify):
-    return default_verifier() if verify is DEFAULT else verify
 
 
 _SAVER = None
 
 
 def checkpointer():
-    """One SQLite checkpointer per process, in the athlete data dir (paused proposals survive restarts)."""
+    """One SQLite checkpointer per process, in the athlete data dir (chats and paused drafts survive restarts)."""
     global _SAVER
     if _SAVER is None:
         from langgraph.checkpoint.sqlite import SqliteSaver
@@ -67,37 +53,47 @@ def checkpointer():
     return _SAVER
 
 
-def _graph(thread_id: str, llm, verify):
+def _graph(thread_id: str, llm):
     tracer = Tracer(traces_dir(), run_id=f"plan-{thread_id}")
-    graph = build_plan_graph(llm=llm, verify=verify, tracer=tracer, checkpointer=checkpointer())
-    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": RECURSION_LIMIT}
-    return graph, config, tracer
+    return (build_plan_graph(llm=llm, tracer=tracer, checkpointer=checkpointer()),
+            {"configurable": {"thread_id": thread_id}}, tracer)
 
 
-def _result(thread_id: str, state: dict, tracer: Tracer) -> RunResult:
-    pending = state.get("__interrupt__")
-    status = "awaiting_approval" if pending else state.get("status", "failed")
-    version = state.get("saved_version")
-    if pending:
-        version = pending[0].value.get("version")
-    return RunResult(thread_id=thread_id, status=status, proposal=state.get("proposal"),
-                     changes=[Change(**c) for c in state.get("changes") or []], failures=state.get("failures") or [],
-                     verifier=state.get("verifier"), version=version, trace=tracer.path)
+def _result(thread_id: str, s: dict, tracer: Tracer) -> RunResult:
+    out = RunResult(thread_id, s.get("status", "failed"), failures=s.get("failures") or [], version=s.get("version"),
+                    trace=tracer.path)
+    if s.get("program"):
+        plan = Plan.model_validate(s["program"])
+        out.summary = plan.change_summary
+        out.changes = diff_programs(Plan.model_validate(s["base"]) if s.get("base") else None, plan)
+    if out.status == "awaiting_approval":
+        out.version = (s.get("based_on") or store.latest_version()) + 1
+    return out
 
 
-def start(action: Literal["new", "roll_forward", "edit", "life_change"], request: str | None = None, llm: BaseChatModel | None = None,
-          verify: Verify | None = DEFAULT, thread_id: str | None = None, today: date | None = None) -> RunResult:
+def start(action: Action, request: str | None = None, llm: BaseChatModel | None = None, thread_id: str | None = None,
+          today: date | None = None) -> RunResult:
+    if action not in get_args(Action):
+        raise ValueError(f"action must be one of {get_args(Action)}, not {action!r}")
+    if action in ("change", "reschedule") and not request:
+        raise ValueError(f"{action} needs a request")
     thread_id = thread_id or uuid.uuid4().hex[:12]
-    graph, config, tracer = _graph(thread_id, llm, _verifier(verify))
-    with _template_method():
-        state = graph.invoke({"messages": [], "action": action, "request": request,
-                              "today": (today or date.today()).isoformat()}, config)
+    graph, config, tracer = _graph(thread_id, llm)
+    with plan_retrieval():
+        state = graph.invoke({"action": action, "request": request, "today": (today or date.today()).isoformat()},
+                             config)
     return _result(thread_id, state, tracer)
 
 
+def load(thread_id: str, llm: BaseChatModel | None = None) -> RunResult:
+    """A run as it stands, e.g. a draft in a chat opened again."""
+    graph, config, tracer = _graph(thread_id, llm)
+    return _result(thread_id, graph.get_state(config).values, tracer)
+
+
 def resume(thread_id: str, decision: Literal["approve", "reject", "revise"], comment: str | None = None,
-           llm: BaseChatModel | None = None, verify: Verify | None = DEFAULT) -> RunResult:
-    graph, config, tracer = _graph(thread_id, llm, _verifier(verify))
-    with _template_method():
+           llm: BaseChatModel | None = None) -> RunResult:
+    graph, config, tracer = _graph(thread_id, llm)
+    with plan_retrieval():
         state = graph.invoke(Command(resume={"decision": decision, "comment": comment}), config)
     return _result(thread_id, state, tracer)

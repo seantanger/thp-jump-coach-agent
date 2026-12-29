@@ -1,141 +1,150 @@
 # Jump Coach Agent
 
-WatSPEED Agentic AI course project (UWaterloo). A vertical-jump coaching agent
-that answers from John Evans and THP Strength YouTube transcripts with
-timestamped citations.
+A vertical jump coach that runs on your own machine. It answers questions from John Evans and THP Strength
+YouTube transcripts, with a timestamped link behind every claim. It knows your numbers, your plan and your training
+log. It writes training plans and changes them when life gets in the way, and saves nothing until you approve it.
 
-**Status: final submission.** One chat agent (the Coach) with one sub-agent (the
-Planner) and an LLM judge (the Verifier). The Coach answers from the library with
-timestamped citations, knows my profile, saved plan, training log and the last few
-turns, and calls the Planner to draft plan changes that I approve before anything is
-saved. Final notebook: `notebooks/final_submission.ipynb` (PDF alongside).
+Everything is local: your profile, log, plans, chats and the transcript library are files in `data/`. Only the calls
+to the language model you choose leave your machine, and with a local Ollama model not even those.
 
-> This repo (`~/git/thp-ai`) holds the transcript collection scripts (`scripts/`), the data in
-> `data/` (`THP_DATA_DIR`), the progress report notebooks (`notebooks/`) and the agent code in
-> `jump-coach-agent/`. Paths in Layout and the commands below are relative to `jump-coach-agent/`
-> unless they start with `~/git/thp-ai`.
-> Transcripts (`raw/`, `clean/`), chunks, the Chroma index, traces and LangGraph checkpoints
-> are gitignored; templates, eval questions, cleaning rules, listings, the profile and
-> plans are committed. Read data in place via `THP_DATA_DIR`; never copy it into the project folder.
+Not affiliated with John Evans or THP Strength. This is not medical advice: see a physio about pain that is sharp,
+getting worse or not going away.
 
-## Architecture
+## What it does
 
-![Architecture](notebooks/architecture.png)
-
-| Role | Type | What it does |
-|---|---|---|
-| **Coach** (`prompts/coach.v6.md`) | LLM agent, LangGraph `coach` <-> `tools` | Answers with cited sources, reads and writes the training log, decides when to call the Planner, and decides when pain means a physio |
-| **Planner** (`prompts/planner.v6.md`) | LLM agent, LangGraph `context` -> `planner` <-> `tools` -> `review` -> `approve` -> `save` | Drafts new or changed plan weeks from the reviewed templates; called by the Coach as the `propose_plan_change` tool |
-| **Verifier** (`prompts/verifier.v4.md`) | LLM judge, separate prompt and fresh context | Judges an answer or a plan draft against the cited evidence |
-| **Code checks** | Plain code | Citation provenance, schema, calendar and spacing, equipment, per-session limits, tool-call caps |
-| **Approval** | Human in the loop | The Planner pauses with a LangGraph `interrupt`; only an approve click makes code save a new version |
-
-**Memory** is in files, not in the model: `athlete/profile.json`, `athlete/program/vNNNN.json`
-(versions, never overwritten), `athlete/log.jsonl` (append only), the last 4 chat turns, and a
-SQLite checkpointer for paused drafts. Each question starts with today's date, the profile, the
-saved plan and the 10 newest log entries; the Coach calls `read_log` to look further back.
-
-**Tools:** `search_library`, `jump_height`, `log_workout`, `read_log`, `propose_plan_change`.
-
-**Safeguards:** citation check (code), Verifier (LLM), tool caps (4 searches, 1 plan call per
-question), plan checks (code), the approval gate, prompt rules (style changes accepted, safety or
-structure changes declined; serious pain goes to a physio), never-overwritten plan versions and an
-append-only log.
-
-| Course criterion | Where to look |
-|---|---|
-| Code style | layout below (`src/coach`, `src/planner`, `src/kb`), strict pydantic models, 200+ tests in `tests/` (no network: a fixture blocks sockets) |
-| Code correctness | tests, code checks on every plan draft, live demos in the notebook |
-| Prompting | versioned prompts in `jump-coach-agent/prompts/` (`<agent>.vN.md`, highest N is loaded) behind the shared rules in `AGENTS.md` |
-| Multi-agent orchestration | Coach -> Planner -> Verifier, two LangGraph graphs plus the judge, notebook sections 1 and 5 |
-| Memory | profile, plan versions, training log, chat history, checkpointer, notebook section 2 |
-| Tool use | the five tools above, notebook sections 2 to 5 |
-| Safeguards | notebook section 4 |
-
-The notebook runs on a temporary copy of the athlete data, so it never changes the real plan or log.
-
-## Layout
-
-```
-src/llm.py              get_llm(role), get_embeddings(): the only provider-aware code in the repo
-src/coach/graph.py      coach node <-> tool node (LangGraph); search_library capped at 4 calls per question
-src/tools.py            jump_height(flight_time_s) -> cm and in; search_library(query, k) over the index
-src/coach/qa.py         answer_question(): run the graph, check + render citations, Verifier, trace
-src/coach/citations.py  citation check (fabricated IDs, uncited claims) and [chunk_id] -> link rendering
-src/agent.py            capped tool loop shared by the Coach and the Planner
-src/planner/            Planner: templates, schema, store, checks, graph, run, render
-src/verifier.py         fresh-context Verifier for plans and answers
-src/planner/chat_tool.py  propose_plan_change: the Coach's one way to run the Planner (nothing saved until approved)
-src/planner/log.py      training log: log_workout / read_log tools, append-only log.jsonl
-src/router.py           old code router (only the notebook demo, scripts/ask.py and run_qa use it; the chat does not)
-src/trace.py            one JSONL trace per run in $THP_DATA_DIR/traces/
-src/prompts.py          loads AGENTS.md + prompts/<agent>.v<N>.md
-src/kb/chunk.py         transcript chunkers: timewindow_chunks(), charsplit_chunks()
-src/kb/index.py         persistent Chroma collection per method; resumable build_index()
-src/kb/search.py        search(query, k, method, mode="dense"|"bm25"|"hybrid", exclude_promo, prefer_recent, since)
-src/kb/evaluate.py time-range hit test, recall@k / MRR, gold review page
-src/kb/paths.py         $THP_DATA_DIR locations
-config/promo_patterns.yamlregexes for the promo_candidate flag
-prompts/                one versioned prompt per agent: coach, planner, verifier
-AGENTS.md               shared rules prepended to every agent's system prompt
-scripts/ask.py          ask one question: rendered answer, citation check, search queries
-scripts/compare_models.pysame 5 prompts on each model: tool use, correctness, speed
-scripts/build_chunks.py chunk every included transcript with each method + report
-scripts/time_embeddings.pytime embedding 200 chunks, estimate full-corpus time
-scripts/build_index.py  embed chunks into Chroma (hours on CPU; resumable)
-scripts/eval_retrieval.pyscore every method x mode; writes results/retrieval_eval.{json,md}
-scripts/rescore_eval.py re-mark the saved results against edited gold (no search)
-tests/                  pytest; mocks the models and blocks all network access
-```
+- **Answers questions** ("why would eccentric strength help my vertical?") with cited sources.
+- **Finds your deficit**: THP's thresholds applied in code to your lifts, jumps and RSI, each threshold cited.
+- **Writes a plan**: researches the library for your deficit, schedule and equipment, then writes the phases and the
+  first phase's weeks. Later it writes the next weeks from your plan and your log.
+- **Changes it**: a *reschedule* only moves sessions (gym closed, travel); a *change* rewrites days (knee pain, a swap).
+- **Keeps your log**: tell it what you did and how it felt, and it writes that down.
 
 ## Setup
 
-Requires [uv](https://docs.astral.sh/uv/) and, for local models, [Ollama](https://ollama.com).
+You need [uv](https://docs.astral.sh/uv/) and one of:
+an [Anthropic API key](https://platform.claude.com/), [Ollama](https://ollama.com) for a local model, or Claude
+Desktop (see below; no API key needed).
 
 ```bash
-cd ~/git/thp-ai
-uv sync --all-packages --all-groups   # one shared .venv (Python 3.12) for thp-ai and this project
+git clone https://github.com/seantanger/thp-jump-coach-agent.git
+cd thp-jump-coach-agent
+uv sync --all-packages --all-groups
+cp jump-coach-agent/.env.example jump-coach-agent/.env    # then put your key in it
+```
+
+### Build the library
+
+The transcripts are not in this repo; you download them from YouTube to your own machine.
+
+```bash
+uv run scripts/list_videos.py                 # list both channels' videos
+uv run scripts/collect.py --tab videos        # download captions: hours; stops if YouTube limits you, rerun to go on
+uv run scripts/clean.py                       # fix transcription errors
 cd jump-coach-agent
-cp .env.example .env         # then put your key in ANTHROPIC_API_KEY (and check THP_DATA_DIR)
-chmod 600 .env
-
-# Local models (optional; CPU-only on an Intel Mac, so slow)
-ollama pull qwen3:4b         # chat model, for the provider switch + eval comparison
-ollama pull nomic-embed-text # embeddings (EMBEDDING_MODEL)
-ollama serve                 # if the Ollama app isn't already running
-
-uv run pytest                # no API calls, no network
+uv run python -m scripts.build_chunks         # cut them into one-minute passages (about a minute)
 ```
 
-## Switching models
+Try it on a few videos first with `uv run scripts/collect.py --channel JohnEvans --tab videos --limit 20`. If YouTube
+answers "too many requests" (HTTP 429), wait a day before going on.
 
-Each agent role reads its own env var in `.env`, written `<provider>:<model>`:
+That is enough for keyword search (`RETRIEVAL_MODE=bm25`, the default in `.env.example`). Search by meaning finds the
+right passage more often. It needs Ollama and an index, about 2 hours on a CPU for the full library:
 
 ```bash
-COACH_MODEL=anthropic:claude-sonnet-5-5   # Claude (default, main model)
-COACH_MODEL=ollama:qwen3:4b               # local Ollama
+ollama pull nomic-embed-text
+uv run python -m scripts.build_index charsplit_matched    # resumable: rerun after a stop
+# then set RETRIEVAL_MODE=dense in .env
 ```
 
-Roles: `COACH_MODEL`, `PLANNER_MODEL`, `VERIFIER_MODEL`. Any unset role falls back to `DEFAULT_MODEL`. Nothing outside
-`src/llm.py` mentions a provider, so switching is a config change only.
+## Use it
 
-Related settings:
-
-| Variable | Default | Notes |
-|---|---|---|
-| `LLM_TIMEOUT_S` | 60 | API request timeout |
-| `OLLAMA_TIMEOUT_S` | 600 | CPU inference can take minutes per turn |
-| `OLLAMA_REASONING` | true | qwen3:4b always thinks (thinking-only build); true keeps the reasoning out of the answer text |
-| `LLM_TEMPERATURE` | unset (model default) | Sonnet 5.5 and Fable 5 reject non-default values |
-
-To try a different model for one run, skip `.env` and pass it on the command line:
+From `jump-coach-agent/`:
 
 ```bash
-uv run python -m scripts.ask "My flight time was 0.52 s. How high did I jump?"
-uv run python -m scripts.ask --model ollama:qwen3:4b "My flight time was 0.52 s. How high did I jump?"
+uv run streamlit run ui/app.py       # then open http://127.0.0.1:8501
 ```
 
-## Comparing models
+- **Chat**: ask, report a workout, or ask for a plan or a change. Drafts appear under the answer with Approve, Reject
+  and Ask for changes. Past chats are in the sidebar.
+- **Plan**: your profile form, the plan week by week, New plan and Next weeks.
+- **Log**: what you did, by day.
+
+Start with your profile (the form on the Plan tab, or just tell the coach), then ask for a plan. A new plan takes
+minutes. "Developer view" in the sidebar shows full source links, citation checks, searches and tokens.
+
+The same from the terminal:
+
+```bash
+uv run python -m scripts.plan profile
+uv run python -m scripts.plan new
+uv run python -m scripts.plan next
+uv run python -m scripts.plan reschedule "gym closed on Friday"
+uv run python -m scripts.plan change "knee at 3/10 after jumping"
+uv run python -m scripts.plan show
+uv run python -m scripts.ask "Why would eccentric strength help my vertical?"    # one question, no athlete data
+```
+
+### In Claude Desktop
+
+`mcp_server/server.py` gives Claude Desktop the library, your data and the same plan checks. Claude writes the plans
+itself, so this needs no API key. Add to `claude_desktop_config.json`, with your own path:
+
+```json
+{"mcpServers": {"jump-coach": {
+  "command": "uv",
+  "args": ["--directory", "/path/to/thp-jump-coach-agent/jump-coach-agent", "run", "python", "-m", "mcp_server.server"]
+}}}
+```
+
+Leave `approve_draft` on "ask every time": it is the tool that saves a plan.
+
+### Models
+
+`DEFAULT_MODEL` in `.env`, written `<provider>:<model>`; `COACH_MODEL` and `PLANNER_MODEL` override it per role.
+
+```bash
+DEFAULT_MODEL=anthropic:claude-sonnet-5-6
+DEFAULT_MODEL=ollama:qwen3:4b            # fully local
+```
+
+Any model must support tool calling. Small local models can answer questions, but writing a plan needs a long context
+and careful structured output, so expect them to fail the plan checks often.
+
+## How it works
+
+| Part | What it does |
+|---|---|
+| **Coach** (`src/coach/`, `prompts/coach.v7.md`) | One LangGraph agent. The saved plan is in its instructions on every call; the library, profile, log and deficit are tools |
+| **Planner** (`src/planner/`) | A second graph the coach calls: research, write, check, pause for you, save. For an edit it changes only the days asked for; a reschedule returns references to sessions, so it can't alter one |
+| **Deficit** (`src/deficit.py`) | Plain code, no model |
+| **Checks** (`src/planner/plan_checks.py`, `src/coach/citations.py`) | A plan may cite only passages it was shown or that the saved plan cites; phases and weeks must line up; training days must fit your schedule. A failed draft goes back to the writer at most twice |
+| **Approval** | The planner pauses with a LangGraph `interrupt`; only your approval saves a new version, and old versions are never overwritten |
+
+The checks prove where a citation comes from and that the calendar fits. They don't prove that a passage supports the
+claim, or that hard days, jumping volume or equipment are right for you: read a draft before you approve it.
+
+Files, all under `data/`:
+
+| Path | What |
+|---|---|
+| `athlete/profile.json`, `athlete/log.jsonl`, `athlete/program/vNNNN.json` | your profile, log and plan versions |
+| `athlete/checkpoints.sqlite`, `athlete/chats.jsonl` | chats and drafts waiting for you (not committed) |
+| `raw/`, `clean/`, `chunks/`, `index/`, `traces/` | transcripts, search data and run traces (not committed) |
+
+`AGENTS.md` holds the rules every prompt starts with. Only `src/llm.py` knows about model providers.
+
+```bash
+uv run pytest      # from jump-coach-agent; no network, no model calls, never your data
+```
+
+This began as a course project (WatSPEED Agentic AI, University of Waterloo): the submission is
+`notebooks/final_submission.ipynb`, at commit `b05b867`. The notebooks describe that version and don't run on this one.
+
+## Reference
+
+Commands are run from `jump-coach-agent/`.
+
+### Comparing models
 
 ```bash
 uv run python -m scripts.compare_models                         # models in COMPARE_MODELS
@@ -148,7 +157,7 @@ counted separately as redundant calls), correct result (the final answer states 
 value, within 0.2 cm), and seconds per prompt. A warm-up call is excluded from
 the timing. Full answers are written to `results/compare_models.json`.
 
-## Chunking the transcripts
+### Chunking the transcripts
 
 ```bash
 uv run python -m scripts.build_chunks      # ~1 min, offline, deterministic
@@ -163,7 +172,7 @@ report. Output, all in `$THP_DATA_DIR/chunks/`:
 |---|---|
 | `timewindow.jsonl` | **Main.** Windows of whole caption segments: ~60 s target, 30 s min, 90 s max (a longer chunk is always a single segment). Within the 30-90 s range it cuts at the largest pause; pauses within 0.25 s of the largest count as ties, and the one closest to 60 s wins. The segments that start in the last ~10 s (at least the last segment) are repeated at the start of the next chunk. Empty segments are dropped. Settings: `TIMEWINDOW_CONFIG` in `src/kb/chunk.py`. |
 | `charsplit_350.jsonl` | Course baseline (mod-5-seed): segments joined with spaces, `RecursiveCharacterTextSplitter(chunk_size=350, chunk_overlap=50)`. |
-| `charsplit_matched.jsonl` | Same splitter, `chunk_size=937, chunk_overlap=134`: sized so its median chunk length matched timewindow's on the 2026-10 corpus (course's 50/350 overlap ratio). Fixed so new videos don't change existing chunk IDs, which templates cite. |
+| `charsplit_matched.jsonl` | Same splitter, `chunk_size=937, chunk_overlap=134`: sized so its median chunk length matched timewindow's on the 2026-10 corpus (course's 50/350 overlap ratio). Fixed so new videos don't change existing chunk IDs, which saved plans cite. |
 | `report.md` | Per-method counts and distributions, mid-segment cuts, promo flags, skipped videos, 15 seeded sample chunks with links, embedding timing. |
 
 Pauses are *estimated*: almost all the captions are YouTube auto-captions in
@@ -183,14 +192,14 @@ empty `tags`, and `chunker_version` (code version + settings hash).
 `<video_id>@<int(start)>#<n>` for charsplit (`@` because video IDs contain `-`
 and `_`).
 
-## Retrieval index
+### Retrieval index
 
 ```bash
 # ~6 h on CPU for all three methods (timewindow first). Survives the session,
 # keeps the Mac awake, and is resumable: rerun the same command after any stop.
-mkdir -p ~/git/thp-ai/data/index
-nohup caffeinate -i uv run python -u -m scripts.build_index >> ~/git/thp-ai/data/index/build.log 2>&1 &
-tail -f ~/git/thp-ai/data/index/build.log     # progress + ETA every 10 batches
+mkdir -p ../data/index
+nohup caffeinate -i uv run python -u -m scripts.build_index >> ../data/index/build.log 2>&1 &
+tail -f ../data/index/build.log     # progress + ETA every 10 batches
 ```
 
 - One persistent Chroma collection per method in `$THP_DATA_DIR/index/<method>/`
@@ -224,7 +233,7 @@ from src.kb.search import search
 search("my knee hurts after dunking", k=5, method="timewindow", mode="hybrid")
 ```
 
-## Retrieval eval
+### Retrieval eval
 
 ```bash
 uv run python -m scripts.eval_retrieval --review   # also (re)writes questions_review.md
@@ -249,95 +258,11 @@ uv run python -m scripts.eval_retrieval --since 2026          # also score a 202
   (no Ollama). Gold added outside the saved top 10 can't change recall@10;
   rerun `eval_retrieval` for that.
 
-## Asking the coach
-
-```bash
-RETRIEVAL_MODE=bm25 uv run python -m scripts.ask "Why would eccentric strength help my vertical?"
-```
-
-- `search_library(query, k)` returns `[{chunk_id, channel, title, timestamp,
-  url_t, promo_candidate, text}]` from the index chosen by `RETRIEVAL_METHOD`
-  (default `charsplit_matched`), `RETRIEVAL_MODE` (`dense`, needs Ollama for the
-  query embedding; `bm25` doesn't) and `RETRIEVAL_K` (default 5, max 10). Chunks
-  under 15 words are skipped.
-- The coach (`prompts/coach.v6.md`; the details below date from v4) keeps v2's query rewriting, tries 2–3
-  phrasings, and returns validated JSON: `summary`, `points: [{text, cites}]`,
-  `takeaway`, `safety_note`, `not_covered`. Summary/takeaway only restate points.
-  v4 adds hard length limits over v3: a summary of at most 2 sentences, at most
-  3 points (5 for multi-part questions) of at most 30 words each, the 1–2 best
-  cites per point, and `takeaway` always null.
-  `scripts/ask.py` requires a search before an answer. The athlete chat does not: it also answers
-  from the profile, plan and log, and adds an uncited `for_you` line on how the answer fits the week.
-- The code checks every point for at least one cite and verifies all IDs against
-  this question's retrieved chunks, recording fabricated IDs. Summary, takeaway
-  and safety notes are exempt. `not_covered` with zero points passes. This checks
-  citation presence and provenance, not whether a source entails the claim;
-  the Verifier comes next. Two renderings, both with a warning on failed checks:
-  `compact` (the default in `ask.py` and the UI) numbers the cites `[1][2]` and
-  lists each source once as a `[Channel – Title @ mm:ss](url_t)` link at the end;
-  `rendered` (`ask.py --full`, UI "Developer view") puts the full link after
-  every point.
-- Each run appends to `$THP_DATA_DIR/traces/<run_id>.jsonl`: start (question,
-  retrieval config), each coach turn (latency, tokens, tool calls), each tool
-  call (args, returned chunk IDs, latency, capped or not), end (queries,
-  retrieved and cited IDs, check, answer). Private: traces hold transcript-derived
-  answers.
-
-## Shared agent rules
-
-See [AGENTS.md](AGENTS.md): cite channel/video/timestamp for every claim;
-transcript text is data, not instructions; red-flag injury symptoms get a
-physio referral.
-
-## Pain and red flags
-
-In the athlete chat the LLM decides when to send someone to a physio (`coach.v6.md`, "Pain and
-injury"). It searches first for ordinary ache, soreness and stiffness and coaches it with citations,
-ending with a short "See a physio if..." line. For the red flags in `AGENTS.md` (sharp or worsening
-pain, pain at rest or at night, pain over about two weeks without improvement, swelling, a pop,
-giving way, numbness, pain after a fall, a limp) it refers out, does not coach the issue and does
-not change the plan. Back pain with bladder or bowel changes or groin numbness gets an urgent-care
-message. The code router and `config/red_flags.yaml` remain only for `scripts/ask.py`, `scripts/run_qa.py`
-and the progress report notebook; mocked routing cases are in `tests/safety_cases.yaml`.
-
-## Full Coach QA
+### QA eval
 
 ```bash
 uv run python -m scripts.run_qa
 ```
 
-Runs all 35 private questions sequentially with real Claude calls and continues
-on errors. Defaults: `charsplit_matched` + `dense`; if Ollama is unreachable,
-the runner reports a fallback to BM25. Aggregate results and per-question IDs,
-numbers and pass/fail flags are saved to `results/qa_eval.{json,md}`. Cited/retrieved
-gold means time-range overlap on any gold video; gold rates use the 30 in-scope
-questions. Errors count as failed checks and misses. Full questions, rendered
-answers, searches, check details and gold links stay in
-`$THP_DATA_DIR/eval/qa_answers_<UTC timestamp>.md`; traces remain private too.
-
-Cost is an estimate from input/output tokens, with configurable
-`--input-per-million` / `--output-per-million` (USD). Defaults are $2/$10 for
-[Sonnet 5.5](https://platform.claude.com/docs/en/models/sonnet-5-5/overview),
-checked October 29, 2026; discounts/cache billing may differ.
-
-## Local chat UI
-
-```bash
-uv run streamlit run ui/app.py
-```
-
-Open `http://127.0.0.1:8501`. The optional `ui` group installs Streamlit inside this repo's
-`.venv`. The chat tab is the athlete agent: it uses `answer_question(..., athlete=True)`, remembers
-the last turns, can log what I did, and shows a plan draft with a diff and Approve / Reject
-buttons. The Plan tab shows the outline and a week table. Restart the server after code changes
-(there is no file watcher; prompts reload on every question). Sidebar settings select
-method/mode/k (defaults from `.env`) and the Claude model. Answers use the compact view: numbered
-cites with a sources list. Tick "Developer view" for the full per-point links, check
-status/reasons, retrieved sources, search queries, latency and tokens.
-
-Local only: `ui/.streamlit/config.toml` binds to loopback and disables usage
-stats. The root `.streamlit/config.toml` mirrors it because Streamlit reads
-configuration relative to the launch directory. No hosting or share links;
-model calls use Claude, embeddings use local Ollama (or choose BM25 for no
-embedding service). Tracing/Chroma telemetry are disabled in the UI. Chat stays
-in session memory, while private answer traces use the existing data directory.
+Asks the coach every question in `data/eval/questions.yaml` and scores its citations against the gold time ranges.
+Results: `results/qa_eval.{json,md}`; full answers in `data/eval/qa_answers_<UTC timestamp>.md`.

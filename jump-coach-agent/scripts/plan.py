@@ -1,9 +1,11 @@
-"""The Planner from the command line: profile, new plan, next weeks, show. Every change asks for approval.
+"""The Planner from the command line. Every change asks for approval.
 
 Usage:
     uv run python -m scripts.plan profile                  # answer prompts (lb / in), or --from-json PATH
-    RETRIEVAL_MODE=bm25 uv run python -m scripts.plan new  # outline + first 1-2 weeks
-    RETRIEVAL_MODE=bm25 uv run python -m scripts.plan next # next 1-2 weeks
+    uv run python -m scripts.plan new                      # outline and the first phase's weeks (minutes)
+    uv run python -m scripts.plan next                     # the saved plan's next weeks
+    uv run python -m scripts.plan reschedule "gym closed on Friday"       # sessions only move
+    uv run python -m scripts.plan change "knee at 3/10 after jumping"     # the sessions themselves change
     uv run python -m scripts.plan show                     # this week and the months ahead
     add --full to any command for the developer view (source links, paths, checks, trace)
 """
@@ -18,9 +20,9 @@ from pathlib import Path
 from src.kb.evidence import chunk_meta
 from src.planner import run
 from src.planner.render import render_outline, render_proposal, render_week
-from src.planner.schema import Profile
+from src.planner.schema import PLAN_METHOD, Profile
 from src.planner.store import load_profile, load_program, save_profile
-from src.planner.templates import TEMPLATE_METHOD
+from src.progress import reporting
 
 def _ask(prompt: str, default=None, cast=str):
     raw = input(f"{prompt}{f' [{default}]' if default not in (None, '') else ''}: ").strip()
@@ -48,8 +50,9 @@ def profile_command(args) -> None:
         days = _ask("available days (e.g. mon,wed,fri,sat)", ",".join(d.get("available_days", [])))
         event_date = _ask("event date YYYY-MM-DD (blank for none)", (d.get("event") or {}).get("date"))
         profile = Profile.model_validate({
+            **d,  # keep what these prompts don't ask for
             "training_age_years": float(_ask("years of serious training", d.get("training_age_years", 1.0))),
-            "lifts": lifts,
+            "lifts": {**(d.get("lifts") or {}), **lifts},
             "standing_vertical_in": _number_or_none(str(_ask("standing vertical (in)", d.get("standing_vertical_in")) or "")),
             "approach_vertical_in": _number_or_none(str(_ask("approach vertical (in)", d.get("approach_vertical_in")) or "")),
             "standing_reach_in": _number_or_none(str(_ask("standing reach (in)", d.get("standing_reach_in")) or "")),
@@ -63,7 +66,8 @@ def profile_command(args) -> None:
             "event": {"date": event_date, "name": _ask("event name", (d.get("event") or {}).get("name", "test day"))}
             if event_date else None,
             "goal": _ask("goal", d.get("goal", "jump higher")),
-            "knee_pain": None,
+            "knee_pain": d.get("knee_pain"),
+            "bodyweight_lb": _number_or_none(str(_ask("bodyweight (lb)", d.get("bodyweight_lb")) or "")),
             "injury_notes": _ask("injury notes", d.get("injury_notes", "")) or "",
         }, strict=False)
     path = save_profile(profile)
@@ -91,7 +95,7 @@ def show_command(args) -> None:
     sources = None
     if args.full:
         cites = {c for w in program.weeks for d in w.days for s in d.sessions for c in s.cites}
-        sources = chunk_meta(cites, method=TEMPLATE_METHOD)
+        sources = chunk_meta(cites, method=PLAN_METHOD)
     print(render_outline(program, full=args.full) + "\n")
     print(render_week(program, date.today(), full=args.full, sources=sources))
 
@@ -104,6 +108,8 @@ def main() -> None:
     p.add_argument("--from-json")
     sub.add_parser("new")
     sub.add_parser("next")
+    for action in ("reschedule", "change"):
+        sub.add_parser(action).add_argument("request", help="what you want, in your words")
     sub.add_parser("show")
     args = parser.parse_args()
 
@@ -112,7 +118,9 @@ def main() -> None:
     elif args.command == "show":
         show_command(args)
     else:
-        _decide(run.start("new" if args.command == "new" else "roll_forward"), args.full)
+        with reporting(lambda kind, text: print(f"  · {text}", flush=True)):
+            _decide(run.start({"next": "next_weeks"}.get(args.command, args.command),
+                              request=getattr(args, "request", None)), args.full)
 
 
 if __name__ == "__main__":

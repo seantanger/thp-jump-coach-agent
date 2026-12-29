@@ -1,38 +1,17 @@
-"""Check structured Coach points for citation presence and retrieved-ID provenance.
-
-Render valid IDs as timestamp links. Summary, takeaway and policy safety notes
-are exempt; this is not an entailment check.
-"""
+"""Citations in the coach's answers: `[chunk_id]` right after a claim. Checked against the passages the chat's tools
+showed, and rendered as links. This checks where a citation comes from, not whether it supports the claim."""
 
 from __future__ import annotations
 
-import json
 import re
 
-from pydantic import BaseModel, ConfigDict
+_ID = r"[\w-]{11}@\d+(?:#\d+)?"
+CITE = re.compile(rf"`?\[\s*({_ID}(?:[\s,;]+{_ID})*)\s*\]`?")  # models sometimes add code marks
 
 
-class Point(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    text: str
-    cites: list[str]
-
-
-class CoachAnswer(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    summary: str
-    points: list[Point]
-    takeaway: str | None = None   # always null by the prompt; a missing key is not worth rejecting an answer
-    safety_note: str | None = None
-    not_covered: bool = False
-    for_you: str | None = None  # how it fits this athlete's own plan; their data, so no citation
-
-
-def parse_answer(raw: str) -> dict:
-    raw = raw.strip()
-    if raw.startswith("```"):
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
-    return CoachAnswer.model_validate(json.loads(raw)).model_dump()
+def cited_ids(text: str) -> list[str]:
+    """Every cited chunk id, in order, once each."""
+    return list(dict.fromkeys(i for m in CITE.finditer(text) for i in re.findall(_ID, m[1])))
 
 
 def link(chunk: dict) -> str:
@@ -41,58 +20,30 @@ def link(chunk: dict) -> str:
     return f"[{chunk['channel']} – {title} @ {chunk['timestamp']}]({chunk['url_t']})"
 
 
-def check_citations(answer: dict, retrieved_ids, *, referral=False) -> dict:
-    answer = CoachAnswer.model_validate(answer).model_dump()
-    cited = list(dict.fromkeys(cid for p in answer["points"] for cid in p["cites"]))
-    fabricated = [cid for cid in cited if cid not in retrieved_ids]
-    uncited = [p["text"] for p in answer["points"] if not p["cites"]]
-    reasons = []
-    if fabricated:
-        reasons.append(f"cites {len(fabricated)} chunk ID(s) not retrieved in this run: {', '.join(fabricated)}")
-    if uncited:
-        reasons.append(f"{len(uncited)} point(s) with no citation")
-    if not answer["points"] and not answer["not_covered"] and not referral and not answer["for_you"]:
-        reasons.append("no points without not_covered or referral")
-    return dict(passed=not reasons, cited=cited, fabricated=fabricated,
-                uncited_claims=uncited, not_covered=answer["not_covered"], reasons=reasons)
+def check_citations(text: str, shown) -> dict:
+    cited = cited_ids(text)
+    fabricated = [i for i in cited if i not in shown]
+    reasons = [f"cites {len(fabricated)} passage(s) not shown in this chat: {', '.join(fabricated)}"] if fabricated else []
+    if not text.strip():
+        reasons.append("no answer")
+    return dict(passed=not reasons, cited=cited, fabricated=fabricated, not_covered=not cited, reasons=reasons)
 
 
-def render(answer: dict, retrieved: dict[str, dict], check: dict | None = None) -> str:
-    parts = [answer["summary"]]
-    for point in answer["points"]:
-        links = " ".join(link(retrieved[c]) if c in retrieved else f"[⚠ unknown source {c}]"
-                         for c in point["cites"])
-        parts.append(f"- {point['text']} {links}".rstrip())
-    if answer.get("takeaway"):
-        parts.append(answer["takeaway"])
-    if answer.get("for_you"):
-        parts.append(f"**For you:** {answer['for_you']}")
-    if answer.get("safety_note"):
-        parts.append(answer["safety_note"])
-    text = "\n\n".join(p for p in parts if p)
-    if check and not check["passed"]:
-        text = f"> ⚠ Citation check failed: {'; '.join(check['reasons'])}. Treat this answer with caution.\n\n{text}"
-    return text
+def render(text: str, shown: dict[str, dict], check: dict) -> str:
+    """Developer view: the full source link at every citation."""
+    body = CITE.sub(lambda m: " ".join(link(shown[i]) if i in shown else f"[⚠ unknown source {i}]"
+                                       for i in re.findall(_ID, m[1])), text)
+    if check["passed"]:
+        return body
+    return f"> ⚠ Citation check failed: {'; '.join(check['reasons'])}. Treat this answer with caution.\n\n{body}"
 
 
-def render_compact(answer: dict, retrieved: dict[str, dict], check: dict | None = None) -> str:
-    """Athlete view: numbered citations and one sources line per video moment, not a link per claim."""
-    numbers: dict[str, int] = {}
-    bullets = []
-    for point in answer["points"]:
-        marks = "".join(f"[{numbers.setdefault(c, len(numbers) + 1)}]" if c in retrieved else "[⚠]"
-                        for c in point["cites"])
-        bullets.append(f"- {point['text']} {marks}".rstrip())
-    parts = [answer["summary"], "\n".join(bullets)]
-    if answer.get("takeaway"):
-        parts.append(answer["takeaway"])
-    if answer.get("for_you"):
-        parts.append(f"**For you:** {answer['for_you']}")
-    if answer.get("safety_note"):
-        parts.append(f"*{answer['safety_note']}*")
+def render_compact(text: str, shown: dict[str, dict], check: dict) -> str:
+    """Athlete view: numbered citations, and each source linked once at the end."""
+    numbers = {i: n for n, i in enumerate((i for i in check["cited"] if i in shown), 1)}
+    body = CITE.sub(lambda m: "".join(f"[{numbers[i]}]" if i in numbers else "[⚠]" for i in re.findall(_ID, m[1])), text)
     if numbers:
-        parts.append("**Sources**\n" + "\n".join(f"{n}. {link(retrieved[c])}" for c, n in numbers.items()))
-    text = "\n\n".join(p for p in parts if p)
-    if check and not check["passed"]:
-        text = f"> ⚠ Some of this answer isn't backed by a retrieved source. Treat it with caution.\n\n{text}"
-    return text
+        body += "\n\n**Sources**\n" + "\n".join(f"{n}. {link(shown[i])}" for i, n in numbers.items())
+    if check["passed"]:
+        return body
+    return f"> ⚠ Some of this answer isn't backed by a retrieved source. Treat it with caution.\n\n{body}"

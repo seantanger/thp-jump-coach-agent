@@ -1,4 +1,5 @@
-"""Athlete profile, program versions and Planner proposals (spec §4). Strict: unknown keys fail."""
+"""Athlete profile, plans and program versions. Unknown keys fail; values are coerced (a model's tool call sends dates
+as strings)."""
 
 from __future__ import annotations
 
@@ -6,16 +7,23 @@ import re
 from datetime import date, datetime
 from typing import Any, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, create_model, field_validator
 
 from src.units import Quantity
 
 Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 WEEKDAYS: tuple[str, ...] = get_args(Weekday)
+# Flight time reads a few inches under jump and reach (it starts from toe-off), so compare jumps measured alike.
+Method = Literal["flight_time", "jump_and_reach", "estimate"]
+JumpStyle = Literal["one_foot", "two_foot", "both"]
+# Plans cite this method's chunk ids. Ids are only unique within one method, so everything that reads or checks a plan
+# uses it, whatever the chat searches.
+PLAN_METHOD = "charsplit_matched"
+JUMPS = ("standing_vertical_in", "approach_vertical_in", "squat_jump_in", "drop_jump_in")
 
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid")
 
 
 class Event(_Strict):
@@ -35,14 +43,37 @@ class Profile(_Strict):
     approach_vertical_in: float | None
     standing_reach_in: float | None
     height_in: float | None
+    bodyweight_lb: float | None = None
+    rsi: float | None = None            # reactive strength index, e.g. 4-jump repeat test: air time / ground time
+    squat_jump_in: float | None = None  # from a paused squat, no countermovement
+    drop_jump_in: float | None = None   # off an 18-24 in box
+    drop_jump_box_in: float | None = None  # box height used; the drop jump threshold assumes 18-24 in
+    methods: dict[str, Method] = {}     # how each jump was measured, e.g. {"standing_vertical_in": "flight_time"}
     days_per_week: int
     available_days: list[Weekday]
     session_minutes: int
     equipment: list[str]
-    event: Event | None
+    event: Event | None = None
     goal: str
     knee_pain: KneePain | None
     injury_notes: str = ""
+    jump_style: JumpStyle | None = None  # takeoff: one foot, two feet, or both
+    birth_year: int | None = None        # not age: age goes stale; derive it when read
+
+    @field_validator("methods")
+    @classmethod
+    def _jumps(cls, methods: dict[str, str]) -> dict[str, str]:
+        bad = [k for k in methods if k not in JUMPS]
+        if bad:
+            raise ValueError(f"methods are for jump heights {JUMPS}, not {bad}")
+        return methods
+
+    @field_validator("birth_year")
+    @classmethod
+    def _born(cls, year: int | None) -> int | None:
+        if year is not None and not 1900 <= year <= date.today().year:
+            raise ValueError(f"birth_year {year} is not a plausible year")
+        return year
 
     @field_validator("lifts")
     @classmethod
@@ -58,6 +89,11 @@ class Profile(_Strict):
         if not 1 <= n <= 7:
             raise ValueError("days_per_week must be 1-7")
         return n
+
+
+# What save_profile takes: any of Profile's fields; one left out or null stays as it is
+ProfileChanges = create_model("ProfileChanges", __base__=_Strict, __module__=__name__,
+                              **{name: (f.annotation | None, None) for name, f in Profile.model_fields.items()})
 
 
 class Deviation(_Strict):
@@ -110,7 +146,7 @@ class Macrocycle(_Strict):
     model: str
     template_id: str
     start: date
-    event_date: date | None
+    event_date: date | None = None
     end: Literal["taper", "unload"]
     cites: list[str]
 
@@ -130,16 +166,20 @@ class Outline(_Strict):
     tendon_track: TendonTrack | None
 
 
-class Program(_Strict):
-    version: int
-    based_on: int | None
-    created_at: datetime
+class Plan(_Strict):
+    """A plan as the planner writes it; Program is a saved version of one."""
     change_summary: str
     profile_snapshot: Profile
     macrocycle: Macrocycle
     mesocycles: list[Mesocycle]
     tendon_track: TendonTrack | None
     weeks: list[Week]
+
+
+class Program(Plan):
+    version: int
+    based_on: int | None
+    created_at: datetime
 
 
 class Reason(_Strict):

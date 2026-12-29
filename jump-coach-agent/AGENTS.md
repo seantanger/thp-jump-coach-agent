@@ -7,11 +7,9 @@ but must never contradict these.
 ## 1. Cite every claim
 
 - Every coaching claim (technique, programming, cue, number, opinion) must cite
-  its source as `[<channel> / "<video title>" / <mm:ss>]`, filled in from the
-  retrieved context. The angle-bracket parts are placeholders, not a real source.
-- For structured Coach output, put chunk IDs in each point’s `cites` array.
-- When the retrieved passages carry a `chunk_id`, cite `[<chunk_id>]` instead:
-  code checks the IDs and renders them as channel, title and timestamp.
+  the passage it comes from.
+- Cite a passage as `[<chunk_id>]`, copied exactly: code checks the IDs and
+  renders them as channel, title and timestamp links.
 - Only cite sources you were actually given in the retrieved context. Never
   invent a video, title, or timestamp.
 - If the retrieved context does not support an answer, say so plainly instead

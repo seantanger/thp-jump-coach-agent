@@ -22,7 +22,7 @@ class ScriptedChatModel(BaseChatModel):
         return "scripted"
 
     def bind_tools(self, tools, **kwargs):
-        self.bound_tools = [t.name for t in tools]
+        self.bound_tools = [getattr(t, "name", None) or t.__name__ for t in tools]
         return self
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
@@ -40,7 +40,7 @@ def test_agent_calls_tool_and_uses_result():
     state = build_graph(llm=model).invoke({"messages": [HumanMessage("0.52 s flight?")]})
     messages = state["messages"]
 
-    assert model.bound_tools == ["jump_height", "search_library"]
+    assert model.bound_tools == ["jump_height", "search_library", "read_around"]
     assert [type(m) for m in messages] == [HumanMessage, AIMessage, ToolMessage, AIMessage]
     assert messages[2].tool_call_id == "call_1"
     assert json.loads(messages[2].content) == {"cm": 33.16, "in": 13.06}

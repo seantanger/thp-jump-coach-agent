@@ -13,6 +13,7 @@ this repo. Same input + settings give the same files and chunk IDs.
 
 from __future__ import annotations
 
+import argparse
 import json
 import random
 import statistics
@@ -161,6 +162,7 @@ def build_report(
 
 
 def main() -> None:
+    argparse.ArgumentParser(description="Chunk every included transcript; rewrites data/chunks.").parse_args()
     root = data_dir()
     clean_dir, out_dir = root / "clean", chunks_dir()
     out_dir.mkdir(exist_ok=True)

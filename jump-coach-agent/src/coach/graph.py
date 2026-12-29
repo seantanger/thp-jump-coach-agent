@@ -15,6 +15,7 @@ from langgraph.prebuilt import tools_condition
 
 from src.agent import SEARCH_TOOL, run_capped
 from src.llm import get_llm
+from src.planner.steps import without_thinking
 from src.prompts import load_prompt
 from src.tools import TOOLS
 from src.trace import Tracer, usage
@@ -28,20 +29,26 @@ class CoachState(MessagesState):
 
 
 def build_graph(llm: BaseChatModel | None = None, role: str = "coach", tracer: Tracer | None = None,
-                search_cap: int = SEARCH_CAP, require_search: bool = False, extra_tools=()):
-    """Compile the agent graph. Pass `llm` to inject a model (tests, comparisons)."""
+                search_cap: int = SEARCH_CAP, require_search: bool = False, extra_tools=(), context=None,
+                checkpointer=None):
+    """Compile the agent graph. Pass `llm` to inject a model (tests, comparisons). `context()` gives text added to the
+    system prompt on every call; with a `checkpointer`, a thread id keeps the conversation."""
     llm = llm or get_llm(role)
     all_tools = [*TOOLS, *extra_tools]
     llm_with_tools = llm.bind_tools(all_tools)
-    system = SystemMessage(content=load_prompt(role))
+    prompt = load_prompt(role)
     tracer = tracer or Tracer()
     tools = {t.name: t for t in all_tools}
 
     def coach(state: CoachState) -> dict:
         t0 = time.perf_counter()
-        response = llm_with_tools.invoke([system, *state["messages"]])
+        system = SystemMessage(f"{prompt}\n\n{context()}" if context else prompt)
+        # earlier answers followed another system prompt (the date, a plan approved since): send them without thinking
+        said = state["messages"]
+        now = max(i for i, m in enumerate(said) if isinstance(m, HumanMessage))
+        response = llm_with_tools.invoke([system, *without_thinking(said[:now]), *said[now:]])
         if require_search and not response.tool_calls and not state.get("search_calls", 0):
-            question = next(m.content for m in state["messages"] if isinstance(m, HumanMessage))
+            question = said[now].content
             response = AIMessage(content=response.content, usage_metadata=response.usage_metadata,
                 tool_calls=[{"name": SEARCH_TOOL, "args": {"query": question}, "id": "required_search"}])
         tracer.log("coach", latency_s=round(time.perf_counter() - t0, 3), tokens=usage(response),
@@ -61,4 +68,4 @@ def build_graph(llm: BaseChatModel | None = None, role: str = "coach", tracer: T
     graph.add_edge(START, "coach")
     graph.add_conditional_edges("coach", tools_condition, {"tools": "tools", END: END})
     graph.add_edge("tools", "coach")
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)

@@ -69,6 +69,15 @@ def test_provenance_only_checks_changed_items():
     assert check(v2, previous=v1, retrieved={C}) == []   # C2 is only on the unchanged outline
 
 
+def test_provenance_accepts_cites_from_the_saved_plan():
+    v1 = candidate()  # C2 is on the saved outline
+    w = week(MON + timedelta(days=14))
+    w.days[0].sessions[0] = session(cites=(C2,))
+    v2 = merge_proposal(v1, proposal(kind="roll_forward", with_outline=False, weeks=[w]), profile(), NOW)
+    assert "provenance" not in kinds(check(v2, previous=v1, retrieved={C}))
+    assert "provenance" in kinds(check(candidate(weeks=[w]), retrieved={C}))  # no saved plan: C2 unknown
+
+
 def test_coverage_requires_cites_and_deviation_reason():
     w = week()
     w.days[0].sessions[0] = session(cites=())

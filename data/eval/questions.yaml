@@ -292,6 +292,7 @@ questions:
     question: "How can I tell if I'm still too fatigued from my last workout to train hard today?"
     gold:
       - {video_id: cqA-5pFLiGw, start: 60, end: 520, quote: "here are four ways that I go about measuring fatigue to ensure that my athletes are perfor"}
+      - {video_id: jeAOWx4-fEc, start: 0, end: 290, quote: "here are four ways that I go about measuring fatigue to ensure that my athletes are performing at a high level", by: claude}  # new video 2026-12-09
   - id: q27
     topic: mobility
     difficulty: medium
@@ -328,6 +329,7 @@ questions:
       - {video_id: jtlbfgtYgJk, start: 0, end: 34, quote: 'No matter what life throws at you, you have to find a way to stay consistent.', added: 2026-10-27 miss review}
       - {video_id: jtlbfgtYgJk, start: 593, end: 720, quote: 'it''s about sticking with it and en enjoying the actual process.', added: 2026-10-27 miss review}
       - {video_id: jtlbfgtYgJk, start: 720, end: 798, quote: 'if you stay the course, you''re going to improve.', added: 2026-10-27 miss review}
+      - {video_id: zQaAra5nCd4, start: 58, end: 172, quote: "the number one thing is consistency as far as doing the training for a long period of time", by: claude}  # new video 2026-12-09
   - id: q30
     topic: mindset
     difficulty: hard

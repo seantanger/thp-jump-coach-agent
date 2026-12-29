@@ -54,7 +54,7 @@ def main():
             row.update(error=False, citation_pass=check['passed'], fabricated_count=len(check['fabricated']),
                        cited_gold=any(is_hit(c, question['gold']) for c in cited),
                        retrieved_gold=any(is_hit(c, question['gold']) for c in retrieved),
-                       not_covered=check['not_covered'], referral=bool(result['referral']),
+                       not_covered=check['not_covered'],
                        searches=len(result['queries']), latency_s=result['latency_s'], **result['tokens'])
             gold_links = '\n'.join(f"- https://www.youtube.com/watch?v={g['video_id']}&t={int(g['start'])}s" for g in question['gold'])
             with private.open('a') as f:
@@ -62,7 +62,7 @@ def main():
                         f"Queries: {json.dumps(result['queries'])}\n\nCheck: {json.dumps(check)}\n\nGold:\n{gold_links}\n\n")
         except Exception as exc:
             row.update(error=True, citation_pass=False, fabricated_count=0, cited_gold=False,
-                       retrieved_gold=False, not_covered=False, referral=False, searches=0,
+                       retrieved_gold=False, not_covered=False, searches=0,
                        latency_s=time.perf_counter()-t0)
             with private.open('a') as f:
                 f.write(f"## {question['id']}: {question['question']}\n\nError: {type(exc).__name__}: {exc}\n\n")
@@ -83,7 +83,6 @@ def write_results(output, rows, fallback, args):
         retrieved_gold_rate=sum(r['retrieved_gold'] for r in inside)/max(1,len(inside)),
         out_of_scope_not_covered=sum(r['not_covered'] for r in outside), out_of_scope_count=len(outside),
         in_scope_not_covered=sum(r['not_covered'] for r in inside), in_scope_count=len(inside),
-        referral_count=sum(r['referral'] for r in rows),
         mean_searches=sum(r['searches'] for r in rows)/n, mean_latency_s=sum(r['latency_s'] for r in rows)/n,
         input_tokens=total_in, output_tokens=total_out, total_tokens=total_in+total_out,
         estimated_cost_usd=(total_in*args.input_per_million+total_out*args.output_per_million)/1e6,

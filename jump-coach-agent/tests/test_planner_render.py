@@ -20,7 +20,7 @@ def program(weeks=None):
 
 def test_render_week_athlete_view_has_no_chunk_ids():
     text = render_week(program(), MON)
-    assert text.splitlines()[0] == "Month 1 of 2 · volume · Week 1 of 4"
+    assert text.splitlines()[0] == "Phase 1 of 2 · volume · Week 1 of 4"
     assert "Mon  back squat 5×6 @ 70%" in text
     assert "@95#0" not in text and "vidAAAAAAAA" not in text
     assert text.splitlines()[-1] == "ⓘ sources"
@@ -46,13 +46,13 @@ def test_render_week_full_has_links():
     assert "ⓘ sources" not in text
 
 
-def test_render_outline_lists_months():
+def test_render_outline_lists_phases():
     lines = render_outline(program()).splitlines()
-    assert lines[0].startswith("Month 1 · ") and "volume" in lines[0] and len(lines) == 2
+    assert lines[0].startswith("Phase 1 · ") and "volume" in lines[0] and len(lines) == 2
 
 
 def pending(changes, status="awaiting_approval", **kw):
-    return RunResult(thread_id="t1", status=status, proposal={"summary": "Cut squat volume for weeks 2-4."},
+    return RunResult(thread_id="t1", status=status, summary="Cut squat volume for weeks 2-4.",
                      changes=changes, **kw)
 
 
@@ -72,11 +72,11 @@ def test_render_proposal_athlete_is_short():
 
 
 def test_render_proposal_full_lists_failures_and_paths():
-    failures = [{"check": "fidelity", "path": "weeks[2026-11-02]", "reason": "sets 8 outside 4-5"}]
+    failures = ["2026-11-02: back squat cites nothing"]
     text = render_proposal(pending([], status="failed", failures=failures), full=True)
-    assert "[fidelity] weeks[2026-11-02]: sets 8 outside 4-5" in text
+    assert "- 2026-11-02: back squat cites nothing" in text
     athlete = render_proposal(pending([], status="failed", failures=failures))
-    assert "couldn't" in athlete.lower() and "[fidelity]" not in athlete
+    assert "couldn't" in athlete.lower() and "cites nothing" not in athlete
 
 
 def test_render_proposal_status_messages():

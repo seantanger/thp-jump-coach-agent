@@ -1,19 +1,14 @@
 """Training log: append-only store, the tools, and what the chat and Planner see."""
 
-import json
+from datetime import date, timedelta
 
 import pytest
 from langchain_core.messages import AIMessage
 
-from src.coach.qa import answer_question, athlete_context
-from src.planner.log import add_entry, load_log, log_workout, read_log, recent_log
+from src.coach.qa import answer_question
+from src.planner.log import add_entry, load_log, log_since, log_workout, read_log
 from tests.test_graph import ScriptedChatModel
 from tests.test_qa import fake_search  # noqa: F401 - fixture
-
-
-@pytest.fixture(autouse=True)
-def data_dir(tmp_path, monkeypatch):
-    monkeypatch.setenv("THP_DATA_DIR", str(tmp_path))
 
 
 def test_entries_are_appended_and_sorted_by_date():
@@ -36,11 +31,23 @@ def test_the_same_entry_twice_is_stored_once():
     assert len(load_log()) == 1
 
 
-def test_recent_log_points_at_older_entries():
-    for d in range(1, 13):
-        add_entry(f"2026-11-{d:02d}", f"day {d}")
-    out = recent_log(10)
-    assert "day 12" in out and "day 3" in out and "day 2:" not in out and "2 earlier entries" in out
+def test_log_since_leaves_out_older_entries():
+    add_entry("2026-11-01", "day one")
+    add_entry("2026-11-12", "day twelve", knee_pain=2)
+    assert log_since(date(2026, 11, 2)) == "- 2026-11-12: day twelve (knee 2/10)"
+
+
+def test_a_day_with_entries_is_shown_before_anything_is_added():
+    log_workout.invoke({"day": "2026-11-14", "text": "Squats 4x6 at 185.", "knee_pain": 2})
+    again = log_workout.invoke({"day": "2026-11-14", "text": "Did 185 for 4x6 on squat."})
+    assert again.startswith("NOT saved") and "Squats 4x6 at 185. (knee 2/10)" in again and len(load_log()) == 1
+    log_workout.invoke({"day": "2026-11-14", "text": "Knee fine in the evening.", "add_to_day": True})
+    assert len(load_log()) == 2
+
+
+def test_a_future_day_is_not_logged():
+    with pytest.raises(ValueError, match="after today"):
+        log_workout.invoke({"day": str(date.today() + timedelta(days=1)), "text": "squats"})
 
 
 def test_tools_write_and_read_back():
@@ -50,18 +57,11 @@ def test_tools_write_and_read_back():
     assert "2026-11-09" not in read_log.invoke({"since": "2026-11-10"})
 
 
-def test_chat_context_includes_the_log():
-    add_entry("2026-11-14", "slight knee ache after jumps", knee_pain=2)
-    assert "slight knee ache after jumps (knee 2/10)" in athlete_context()
-
-
-def test_chat_can_log_a_report(fake_search, tmp_path):  # noqa: F811
+def test_chat_can_log_a_report(fake_search):  # noqa: F811
     call = AIMessage("", tool_calls=[{"name": "log_workout", "id": "1",
                                       "args": {"day": "2026-11-18", "text": "squat 4x9 at 160"}}])
-    reply = dict(summary="Logged.", points=[], takeaway=None, safety_note=None, not_covered=False,
-                 for_you="Noted your squat.")
-    model = ScriptedChatModel(responses=[call, AIMessage(json.dumps(reply))])
-    result = answer_question("I squatted 4x9 at 160", llm=model, trace_dir=tmp_path, athlete=True)
+    model = ScriptedChatModel(responses=[call, AIMessage("Logged your squats.")])
+    result = answer_question("I squatted 4x9 at 160", llm=model, athlete=True)
     assert load_log()[0]["text"] == "squat 4x9 at 160" and result["check"]["passed"]
     assert {"log_workout", "read_log"} <= set(model.bound_tools)
 

@@ -73,13 +73,22 @@ def library_results(query: str, k: int | None = None) -> list[dict]:
     config = retrieval_config()
     k = max(1, min(int(config["k"] if k is None else k), MAX_K))
     hits = search(query, k=k, method=config["method"], mode=config["mode"])
-    return [
-        {"chunk_id": c["chunk_id"], "channel": c["channel_name"], "title": c["title"],
-         "timestamp": c["timestamp"], "url_t": c["url_t"], "promo_candidate": c["promo_candidate"],
-         "text": c["text"]}
-        for c in hits
-        if c["word_count"] >= MIN_WORDS
-    ]
+    return [as_result(c) for c in hits if c["word_count"] >= MIN_WORDS]
+
+
+def as_result(c: dict) -> dict:
+    """A chunk record as the tools show it (RESULT_FIELDS)."""
+    return {"chunk_id": c["chunk_id"], "channel": c["channel_name"], "title": c["title"],
+            "timestamp": c["timestamp"], "url_t": c["url_t"], "promo_candidate": c["promo_candidate"],
+            "text": c["text"]}
+
+
+def seconds(timestamp: str) -> int:
+    """'mm:ss' or 'h:mm:ss' -> seconds."""
+    total = 0
+    for part in timestamp.split(":"):
+        total = total * 60 + int(part)
+    return total
 
 
 @tool(response_format="content_and_artifact")
@@ -102,4 +111,22 @@ def search_library(query: str, k: int | None = None) -> tuple[str, list[dict]]:
     return json.dumps(results, ensure_ascii=False), results
 
 
-TOOLS = [jump_height, search_library]
+@tool(response_format="content_and_artifact")
+def read_around(video_id: str, time: str, before: int = 1, after: int = 3) -> tuple[str, list[dict]]:
+    """Read one video's transcript around a time, e.g. to continue past an intro that only says what the video will
+    cover, or to get the rest of a program. Each passage is about a minute.
+
+    Args:
+        video_id: the 11 characters before "@" in a chunk_id.
+        time: where to read, 'mm:ss' or 'h:mm:ss' (a result's timestamp).
+        before: passages to include before that time.
+        after: passages to include after it (at most 10).
+    """
+    from src.kb.evidence import around  # evidence reads this module's retrieval settings
+    results = [as_result(c) for c in around(video_id, seconds(time), max(0, min(before, 10)), max(0, min(after, 10)))]
+    if not results:
+        raise ValueError(f"no video {video_id} in the library")
+    return json.dumps(results, ensure_ascii=False), results
+
+
+TOOLS = [jump_height, search_library, read_around]

@@ -1,203 +1,314 @@
-"""Planner graph: context → Planner (capped tool loop) → checks (retry ≤ 2) → approval interrupt → save.
+"""Planner graph: draft a plan or a change to it, check it in code, pause for the athlete, save on approval.
 
-The Planner only proposes. Code merges the proposal into a candidate version, runs the checks (and the
-Verifier when one is given), pauses for the athlete's decision, and saves only on approval.
+    new, next_weeks:  context -> research -> write -> check -> approve -> save
+    change:           context -> change -> check -> approve -> save
+    reschedule:       context -> reschedule -> check -> approve -> save   (or -> change, when sessions must change)
+
+- new: a whole outline and the first phase's weeks, written from what the research read.
+- next_weeks keeps the saved outline and writes the rest of the phase after the last written week, at most 4.
+- change edits days from this week on; reschedule only moves, drops or combines sessions as written: the model returns
+  references to them and code builds the days, so no session can change.
+A failed check goes back to the writer, at most MAX_RETRIES times. The run pauses at approve for {"decision": "approve"
+| "reject" | "revise", "comment": ...}; revise goes back to the writer with the comment. Nothing is saved before that.
 """
 
 from __future__ import annotations
 
+import json
 import time
-from datetime import date, datetime
-from typing import Callable
+from collections import Counter
+from datetime import date, timedelta
+from typing import TypedDict
 
-from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
-from pydantic import ValidationError
 
-from src.agent import SEARCH_TOOL, run_capped
+from src.kb.evidence import passages, source_index
 from src.llm import get_llm
 from src.planner import store
-from src.planner.checks import run_checks
-from src.planner.log import recent_log
-from src.planner.merge import Change, apply_profile_changes, diff_programs, merge_proposal
-from src.planner.schema import Profile, Program, Proposal, parse_proposal
-from src.planner.templates import list_templates, load_template
-from src.planner.tools import MAX_RETRIES, PLAN_CAPS, PLAN_TOOLS, PLAN_TOTAL_CAP
-from src.prompts import load_prompt
-from src.trace import Tracer, usage
+from src.planner.edit import Reschedule, change_plan, numbered_days, reschedule_plan
+from src.planner.log import log_since
+from src.planner.plan_checks import cite_problems, outline_problems, plan_cites, schedule_problems, week_problems
+from src.planner.schema import Plan, Profile
+from src.planner.write import diagnosis_cites, next_monday, research, write_plan, write_weeks
+from src.progress import report
+from src.trace import Tracer
 
-Verify = Callable[[list[Change], Proposal], tuple[list[str], list[str], dict | None]]
-
-
-class PlanState(MessagesState):
-    action: str
-    request: str | None
-    today: str                 # ISO date; strings keep checkpoints simple
-    used: dict
-    attempts: int              # failed reviews so far
-    proposal: dict | None
-    candidate: str | None      # candidate Program as JSON
-    changes: list
-    failures: list
-    verifier: dict | None
-    status: str
-    saved_version: int | None
+MAX_RETRIES = 2
+EDITS = ("change", "reschedule")
+OUTLINE = ("change_summary", "macrocycle", "mesocycles", "tendon_track")
 
 
-def now() -> datetime:
-    return datetime.now().replace(microsecond=0)
+class PlanState(TypedDict, total=False):
+    action: str          # new | next_weeks | change | reschedule (becomes change when it needs one)
+    today: str           # ISO date; plain JSON values keep checkpoints simple
+    request: str | None  # the athlete's words
+    profile: dict
+    notes: str           # the researcher's notes
+    shown: list[str]     # chunk ids the library tools showed in this run
+    program: dict        # the latest draft (Plan)
+    failures: list[str]
+    comment: str | None  # the athlete's last revise request
+    attempts: int        # failed checks since the last draft the athlete saw
+    based_on: int        # edits: the saved version they start from
+    base: dict           # edits: that version's plan
+    due: list[dict]      # next_weeks: the weeks to write, [{"start", "mesocycle_index"}]
+    changed: list[dict] | None  # change, reschedule: the days the writer returned
+    ref_errors: list[str]       # reschedule: session references that point at nothing
+    version: int         # the saved version
+    status: str          # planning | awaiting_approval | approved | saved | rejected | failed | stale | needs_profile |
+                         # needs_plan | plan_complete (every phase written or past) | no_weeks (none from this week on)
 
 
-def _context_message(state: PlanState, profile, program: Program | None) -> HumanMessage:
-    today = date.fromisoformat(state["today"])
-    lines = [f"Action: {state['action']}", f"Request: {state.get('request') or '(none)'}",
-             f"Today: {today} ({today.strftime('%A')})", f"Reviewed templates: {', '.join(list_templates()) or '(none)'}",
-             f"Athlete profile: {profile.model_dump_json()}"]
-    if program is None:
-        lines.append("Current program: none yet.")
-    else:
-        meso = ", ".join(f"{m.index}:{m.cycle_id} {m.start}..{m.end}" for m in program.mesocycles)
-        last = program.weeks[-1].start if program.weeks else None
-        lines += [f"Current program: v{program.version}; mesocycles {meso}",
-                  f"Last filled week starts {last}" if last else "No weeks filled yet."]
-    lines += ["Training log (what the athlete reported doing and feeling, newest last):", recent_log()]
-    return HumanMessage("\n".join(lines))
+def next_weeks_due(p: Plan, today: date) -> list[dict]:
+    """The weeks after the last written one, or from this week if those are past (missed weeks stay unwritten), to the
+    end of that phase, at most 4; [] once every phase is written or past."""
+    start = max(p.weeks[-1].start + timedelta(weeks=1) if p.weeks else p.macrocycle.start,
+                today - timedelta(days=today.weekday()))
+    meso = next((m for m in p.mesocycles if m.start <= start <= m.end), None)
+    if meso is None:
+        return []
+    n = min(4, ((meso.end - start).days + 7) // 7)
+    return [{"start": (start + timedelta(weeks=i)).isoformat(), "mesocycle_index": meso.index} for i in range(n)]
 
 
-def _retrieved_ids(messages) -> set[str]:
-    ids = set()
-    for m in messages:
-        if not isinstance(m, ToolMessage):
-            continue
-        if isinstance(m.artifact, list):
-            ids |= {r["chunk_id"] for r in m.artifact if isinstance(r, dict) and "chunk_id" in r}
-        elif isinstance(m.artifact, dict) and isinstance(m.artifact.get("cites"), list):
-            ids |= set(m.artifact["cites"])
-    return ids
-
-
-def build_plan_graph(llm: BaseChatModel | None = None, verify: Verify | None = None, tracer: Tracer | None = None,
-                     checkpointer=None):
+def build_plan_graph(llm=None, tracer: Tracer | None = None, checkpointer=None):
     llm = llm or get_llm("planner")
-    llm_with_tools = llm.bind_tools(PLAN_TOOLS)
-    system = SystemMessage(content=load_prompt("planner"))
     tracer = tracer or Tracer()
-    tools = {t.name: t for t in PLAN_TOOLS}
 
-    def context(state: PlanState) -> dict:
+    def context(s: PlanState) -> dict:
         profile = store.load_profile()
-        if profile is None:
-            tracer.log("context", status="needs_profile")
-            return {"status": "needs_profile"}
-        message = _context_message(state, profile, store.load_program())
-        tracer.log("context", action=state["action"], request=state.get("request"))
-        return {"messages": [message], "used": {}, "attempts": 0, "status": "planning"}
+        out = start_state(s["action"], date.fromisoformat(s["today"])) if profile else {"status": "needs_profile"}
+        tracer.log("context", action=s["action"], request=s.get("request"), status=out["status"])
+        return out
 
-    def planner(state: PlanState) -> dict:
-        t0 = time.perf_counter()
-        response = llm_with_tools.invoke([system, *state["messages"]])
-        tracer.log("planner", latency_s=round(time.perf_counter() - t0, 3), tokens=usage(response),
-                   tool_calls=[{"name": c["name"], "args": c["args"]} for c in response.tool_calls])
-        return {"messages": [response]}
+    def research_node(s: PlanState) -> dict:
+        request = s.get("request")
+        if s.get("due"):  # research this phase of the saved plan
+            m = next(m for m in s["base"]["mesocycles"] if m["index"] == s["due"][0]["mesocycle_index"])
+            request = (f"The next weeks of the athlete's saved plan: {m['name']} ({m['emphasis']}), "
+                       f"{s['due'][0]['start']} to {m['end']}. Goal: {m['goal']}." + (f" {request}" if request else ""))
+        report("researching the library...")
+        notes, shown, used = research(llm, Profile.model_validate(s["profile"]), request)
+        report(f"research done: {len(shown)} passages read")
+        tracer.log("research", passages=len(shown), **used)
+        return {"notes": notes, "shown": sorted(shown)}
 
-    def run_tools(state: PlanState) -> dict:
-        out, used = run_capped(state["messages"][-1].tool_calls, tools, state.get("used") or {}, PLAN_CAPS,
-                               PLAN_TOTAL_CAP, tracer)
-        return {"messages": out, "used": used}
+    def write(s: PlanState) -> dict:
+        source = (f"# The athlete's request\n{s['request']}\n\n" if s.get("request") else "") + \
+            f"# Researcher's notes\n{s['notes']}\n\n# Library passages\n{passages(s['shown'])}"
+        base, due, profile = s.get("base"), s.get("due"), Profile.model_validate(s["profile"])
+        if due:
+            since = date.fromisoformat(base["weeks"][0]["start"] if base["weeks"] else base["macrocycle"]["start"])
+            source = (f"# The saved plan (version {s['based_on']})\n{json.dumps({k: base[k] for k in OUTLINE})}\n\n"
+                      f"# Its written weeks\n{json.dumps(base['weeks'])}\n\n"
+                      f"# Training log since the plan started\n{log_since(since)}\n\n# Write these weeks\n"
+                      + "\n".join(f"- {w['start']}, mesocycle_index {w['mesocycle_index']}" for w in due)
+                      + f"\n\n{source}")
+        if draft := s.get("program"):  # a retry or a revise: the writer changes its last draft
+            draft = {k: v for k, v in draft.items() if k != "profile_snapshot"}
+            if due:  # only the new weeks are the writer's
+                draft = {"change_summary": draft["change_summary"], "weeks": draft["weeks"][len(base["weeks"]):]}
+            source += _again("draft", draft, s)
+        if due:
+            report(f"writing the weeks from {due[0]['start']}...")
+            out, used = write_weeks(llm, profile, source, date.fromisoformat(due[0]["start"]))
+            program = {**base, "change_summary": out.change_summary, "profile_snapshot": s["profile"],
+                       "weeks": base["weeks"] + [w.model_dump(mode="json") for w in out.weeks]}
+        else:
+            report("writing the plan...")
+            out, used = write_plan(llm, profile, source, next_monday(date.fromisoformat(s["today"])))
+            program = out.model_dump(mode="json")
+        tracer.log("write", **used)
+        return {"program": program, "failures": []}
 
-    def retry(state: PlanState, failures: list[dict]) -> dict:
-        attempts = state.get("attempts", 0) + 1
-        tracer.log("review", passed=False, attempt=attempts, failures=failures)
-        if attempts > MAX_RETRIES:
-            return {"attempts": attempts, "failures": failures, "status": "failed"}
-        text = "\n".join(f"- [{f['check']}] {f['path']}: {f['reason']}" for f in failures)
-        message = HumanMessage(f"Your proposal failed these checks:\n{text}\n"
-                               "Fix them and return the complete proposal JSON again.")
-        return {"messages": [message], "attempts": attempts, "failures": failures, "used": {}, "status": "planning"}
+    def change(s: PlanState) -> dict:
+        base, today = s["base"], date.fromisoformat(s["today"])
+        source = (f"# The athlete's request\n{s['request']}\n\n# Today\n{s['today']}\n\n"
+                  f"# The saved plan (version {s['based_on']})\n{json.dumps({k: base[k] for k in OUTLINE})}\n\n"
+                  f"# Recent changes (why days were moved or cleared; keep to them)\n{store.recent_changes(today)}\n\n"
+                  f"# Its weeks from this week on (you may change these)\n{json.dumps(editable_weeks(s))}\n\n"
+                  f"# Training log, last 4 weeks\n{log_since(today - timedelta(days=28))}")
+        if s.get("changed") is not None:
+            source += _again("change", s["changed"], s)
+        report("changing the plan...")
+        out, shown, used = change_plan(llm, Profile.model_validate(s["profile"]), source,
+                                       source_index(plan_cites(Plan.model_validate(base))))
+        report(f"changed {len(out.days)} day(s)")
+        tracer.log("change", days=len(out.days), passages=len(shown), **used)
+        return {**edited(s, {d.date.isoformat(): d.model_dump(mode="json") for d in out.days}, out.change_summary),
+                "shown": sorted({*s.get("shown", []), *shown}), "failures": []}
 
-    def review(state: PlanState) -> dict:
-        raw = state["messages"][-1].text
-        current, profile = store.load_program(), store.load_profile()
-        templates = {tid: load_template(tid) for tid in list_templates()}
-        try:
-            proposal = parse_proposal(raw)
-            if proposal.decision == "decline":  # e.g. a missing fact: show the athlete why, save nothing
-                tracer.log("review", declined=True, summary=proposal.summary)
-                return {"proposal": proposal.model_dump(mode="json"), "status": "declined"}
-            candidate = merge_proposal(current, proposal, profile, now())
-            if candidate.macrocycle.template_id not in templates:
-                raise ValueError(f"template_id {candidate.macrocycle.template_id!r} is not a reviewed template; "
-                                 f"use one of {sorted(templates)}")
-        except (ValidationError, ValueError) as exc:
-            return retry(state, [{"check": "schema", "path": "proposal", "reason": str(exc)[:600]}])
-        # Anything read earlier in this run (before a retry or a revise) still counts as retrieved.
-        retrieved = _retrieved_ids(state["messages"])
-        failures = [f.model_dump() for f in run_checks(
-            candidate, previous=current, profile=candidate.profile_snapshot, templates=templates,
-            retrieved_ids=retrieved, gates=[],
-            # edits may change past days ("I did this today"); only new weeks must start in the future
-            today=date.fromisoformat(state["today"]) if proposal.kind in ("new", "roll_forward") else date.min)]
-        changes = diff_programs(current, candidate)
-        verifier = None
-        if not failures and verify is not None:
-            verifier_failures, warnings, raw_result = verify(changes, proposal)
-            verifier = {"warnings": warnings, "result": raw_result}
-            failures = [{"check": "verifier", "path": "proposal", "reason": r} for r in verifier_failures]
-        if failures:
-            return {**retry(state, failures), "verifier": verifier}
-        tracer.log("review", passed=True, attempt=state.get("attempts", 0) + 1, version=candidate.version,
-                   changes=len(changes))
-        return {"proposal": proposal.model_dump(mode="json"), "candidate": candidate.model_dump_json(),
-                "changes": [c.model_dump(mode="json") for c in changes], "failures": [], "verifier": verifier,
-                "status": "awaiting_approval"}
+    def reschedule(s: PlanState) -> dict:
+        p, today, weeks = s["profile"], date.fromisoformat(s["today"]), editable_weeks(s)
+        source = (f"# The athlete's request\n{s['request']}\n\n# Today\n{today} ({today:%A})\n\n"
+                  f"# Their schedule\ndays_per_week {p['days_per_week']}, available_days "
+                  f"{', '.join(p['available_days'])}, session_minutes {p['session_minutes']}\n\n"
+                  f"# Recent changes\n{store.recent_changes(today)}\n\n"
+                  f"# The plan from this week on\n{numbered_days(weeks)}")
+        if s.get("changed") is not None:
+            source += _again("reschedule", s["changed"], s)
+        report("rescheduling...")
+        out, used = reschedule_plan(llm, source)
+        tracer.log("reschedule", needs_program_change=out.needs_program_change, **used)
+        if out.needs_program_change:
+            report(f"needs a program change: {out.needs_program_change}")
+            return {"action": "change", "changed": None, "failures": []}
+        days, errors = reschedule_days(weeks, out)
+        return {**edited(s, days, out.change_summary), "ref_errors": errors, "failures": []}
 
-    def approve(state: PlanState) -> dict:
-        candidate = Program.model_validate_json(state["candidate"])
-        warnings = (state.get("verifier") or {}).get("warnings", [])
-        decision = interrupt({"summary": state["proposal"]["summary"], "changes": state["changes"],
-                              "warnings": warnings, "version": candidate.version})
+    def check(s: PlanState) -> dict:
+        t = time.monotonic()
+        failures = plan_failures(s)
+        attempts = s.get("attempts", 0) + bool(failures)
+        tracer.log("check", failures=failures, attempts=attempts, seconds=round(time.monotonic() - t, 3))
+        if not failures:
+            report("checks passed")
+            return {"status": "awaiting_approval"}
+        report(f"checks failed ({len(failures)}): {failures[0]}")
+        return {"failures": failures, "attempts": attempts,
+                "status": "failed" if attempts > MAX_RETRIES else "planning"}
+
+    def approve(s: PlanState) -> dict:
+        decision = interrupt({"summary": s["program"]["change_summary"]})
         tracer.log("approve", decision=decision)
-        choice = decision.get("decision")
-        if choice == "approve":
+        if decision.get("decision") == "approve":
             return {"status": "approved"}
-        if choice == "revise":
-            comment = decision.get("comment") or "Please revise the proposal."
-            return {"messages": [HumanMessage(f"The athlete asked for changes: {comment}")], "attempts": 0,
-                    "used": {}, "status": "planning"}
+        if decision.get("decision") == "revise":
+            return {"comment": decision.get("comment") or "Please revise the plan.", "attempts": 0,
+                    "status": "planning"}
         return {"status": "rejected"}
 
-    def save(state: PlanState) -> dict:
-        candidate = Program.model_validate_json(state["candidate"])
-        try:
-            store.save_program(candidate)
+    def save(s: PlanState) -> dict:
+        try:  # a new plan is not a change of the old one, so its based_on stays null
+            version = store.save_plan(s["program"], s.get("based_on"))
         except store.StaleProgramError as exc:
             tracer.log("save", status="stale", reason=str(exc))
             return {"status": "stale"}
-        if changes := state["proposal"].get("profile_changes"):
-            # Applied to the profile as it is now, so an edit made while the proposal waited is kept.
-            store.save_profile(Profile.model_validate(apply_profile_changes(store.load_profile().model_dump(), changes), strict=False))
-        tracer.log("save", status="saved", version=candidate.version, profile_changes=changes)
-        return {"status": "saved", "saved_version": candidate.version}
+        tracer.log("save", status="saved", version=version)
+        return {"version": version, "status": "saved"}
 
-    def after_planner(state: PlanState) -> str:
-        last = state["messages"][-1]
-        return "tools" if isinstance(last, AIMessage) and last.tool_calls else "review"
+    def writer(s: PlanState) -> str:
+        return s["action"] if s["action"] in EDITS else "write"
 
     graph = StateGraph(PlanState)
-    for name, node in (("context", context), ("planner", planner), ("tools", run_tools), ("review", review),
-                       ("approve", approve), ("save", save)):
+    for name, node in (("context", context), ("research", research_node), ("write", write), ("change", change),
+                       ("reschedule", reschedule), ("check", check), ("approve", approve), ("save", save)):
         graph.add_node(name, node)
     graph.add_edge(START, "context")
-    graph.add_conditional_edges("context", lambda s: END if s.get("status") == "needs_profile" else "planner")
-    graph.add_conditional_edges("planner", after_planner, {"tools": "tools", "review": "review"})
-    graph.add_edge("tools", "planner")
-    graph.add_conditional_edges("review", lambda s: {"awaiting_approval": "approve", "planning": "planner"}.get(
-        s["status"], END))
-    graph.add_conditional_edges("approve", lambda s: {"approved": "save", "planning": "planner"}.get(s["status"], END))
+    graph.add_conditional_edges("context", lambda s: END if s["status"] != "planning" else
+                                s["action"] if s["action"] in EDITS else "research",
+                                ["research", "change", "reschedule", END])
+    graph.add_edge("research", "write")
+    graph.add_edge("write", "check")
+    graph.add_edge("change", "check")
+    graph.add_conditional_edges("reschedule", lambda s: "change" if s["action"] == "change" else "check",
+                                ["change", "check"])
+    graph.add_conditional_edges("check", lambda s: {"awaiting_approval": "approve", "planning": writer(s)}.get(
+        s["status"], END), ["approve", "write", "change", "reschedule", END])
+    graph.add_conditional_edges("approve", lambda s: {"planning": writer(s), "approved": "save"}.get(s["status"], END),
+                                ["write", "change", "reschedule", "save", END])
     graph.add_edge("save", END)
     return graph.compile(checkpointer=checkpointer)
 
 
-__all__ = ["build_plan_graph", "PlanState", "Verify", "SEARCH_TOOL"]
+def start_state(action: str, today: date) -> dict:
+    """What an action starts from (the profile must exist): the profile and, for an edit, the saved plan. "status" is
+    "planning", or why it can't start."""
+    out = {"action": action, "today": today.isoformat(), "attempts": 0, "status": "planning",
+           "profile": store.load_profile().model_dump(mode="json")}
+    if action == "new":
+        return out
+    saved = store.current_plan()
+    if saved is None:
+        return {"status": "needs_plan"}
+    out |= {"based_on": saved[0], "base": saved[1].model_dump(mode="json")}
+    if action in EDITS:
+        return out if editable_weeks(out) else {"status": "no_weeks"}
+    due = next_weeks_due(saved[1], today)
+    return {**out, "due": due} if due else {"status": "plan_complete"}
+
+
+def _again(what: str, last, s: PlanState) -> str:
+    """The end of a retry's or a revise's message: the last answer and what to change in it."""
+    asks = [*s.get("failures", []), *([f"The athlete asked: {s['comment']}"] if s.get("comment") else [])]
+    return f"\n\n# Your last {what}\n{json.dumps(last)}\n\n# Change it\n" + "\n".join(f"- {a}" for a in asks)
+
+
+def plan_failures(s: PlanState) -> list[str]:
+    """What the draft in s fails: its citations and schedule, and per action a new plan's outline and weeks, next weeks
+    other than the due ones, days outside the weeks an edit may change, a reschedule's references and copies."""
+    plan, profile = Plan.model_validate(s["program"]), Profile.model_validate(s["profile"])
+    base = Plan.model_validate(s["base"]) if s.get("base") else None
+    allowed = {*s.get("shown", []), *diagnosis_cites(profile), *(plan_cites(base) if base else ())}
+    failures = cite_problems(plan, allowed) + schedule_problems(plan, profile, base)
+    if s["action"] == "new":
+        failures += outline_problems(plan) + [x for w in plan.weeks for x in week_problems(w, plan.mesocycles)]
+        failures += [] if plan.weeks else ["write the first mesocycle's weeks day by day"]
+    elif s["action"] == "next_weeks":
+        new = plan.weeks[len(base.weeks):]
+        if [{"start": w.start.isoformat(), "mesocycle_index": w.mesocycle_index} for w in new] != s["due"]:
+            failures.append("write exactly these weeks (start, mesocycle_index): "
+                            + "; ".join(f"{w['start']}, {w['mesocycle_index']}" for w in s["due"]))
+        failures += [x for w in new for x in week_problems(w, plan.mesocycles)]
+    else:
+        dates = {d for w in editable_weeks(s) for d in week_dates(w)}
+        failures += [f"{d['date']} is not a day of the weeks you may change" for d in s["changed"]
+                     if d["date"] not in dates]
+    if s["action"] == "reschedule":
+        failures += s.get("ref_errors", []) + used_twice(s)
+    return failures
+
+
+def week_dates(week: dict) -> set[str]:
+    """The seven dates of a week, whether or not each has a day entry."""
+    start = date.fromisoformat(week["start"])
+    return {(start + timedelta(days=i)).isoformat() for i in range(7)}
+
+
+def this_monday(s: PlanState) -> str:
+    today = date.fromisoformat(s["today"])
+    return (today - timedelta(days=today.weekday())).isoformat()
+
+
+def editable_weeks(s: PlanState) -> list[dict]:
+    """The saved plan's weeks from this week on: the ones a change or reschedule may edit."""
+    return [w for w in s["base"]["weeks"] if w["start"] >= this_monday(s)]
+
+
+def edited(s: PlanState, days: dict[str, dict], summary: str) -> dict:
+    """The state after an edit: the saved plan with these days (by date) replaced, or added in date order. A day left
+    with no sessions is dropped: a day off is a date with no entry."""
+    def merged(w: dict) -> dict:
+        mine = {d["date"]: d for d in w["days"]} | {k: v for k, v in days.items() if k in week_dates(w)}
+        return {**w, "days": [mine[k] for k in sorted(mine) if mine[k]["sessions"] or k not in days]}
+    editable = this_monday(s)
+    return {"changed": list(days.values()), "program": {
+        **s["base"], "change_summary": summary, "profile_snapshot": s["profile"],
+        "weeks": [merged(w) if w["start"] >= editable else w for w in s["base"]["weeks"]]}}
+
+
+def reschedule_days(weeks: list[dict], out: Reschedule) -> tuple[dict[str, dict], list[str]]:
+    """The days a reschedule returns, built from its references to the sessions in these weeks (so no session can
+    change), by date; and the references that point at nothing."""
+    sessions = {d["date"]: d["sessions"] for w in weeks for d in w["days"]}
+    errors, days = [], {}
+    for d in out.days:
+        held = []
+        for r in d.sessions:
+            listed = sessions.get(r.date.isoformat(), [])
+            if 0 <= r.index < len(listed):
+                held.append(listed[r.index])
+            else:
+                errors.append(f"{d.date}: there is no session [{r.index}] on {r.date}")
+        days[d.date.isoformat()] = {"date": d.date.isoformat(), "day_type": d.day_type, "sessions": held}
+    return days, errors
+
+
+def used_twice(s: PlanState) -> list[str]:
+    """Sessions a reschedule placed more often than the plan had them (moved without leaving their old day)."""
+    def counts(weeks):
+        return Counter(json.dumps(x, sort_keys=True) for w in weeks for d in w["days"] for x in d["sessions"])
+    extra = counts(w for w in s["program"]["weeks"] if w["start"] >= this_monday(s)) - counts(editable_weeks(s))
+    return [f"{json.loads(k)['exercise']} is now in the plan {n} more time(s) than before: when you move a session, "
+            "leave it off its old day" for k, n in extra.items()]

@@ -118,3 +118,39 @@ def proposal(kind="new", weeks=None, with_outline=True, profile_changes=None, su
     return Proposal(kind=kind, request=None, decision="accept", summary=summary,
                     reasons=[Reason(text="Template month 1.", cites=[C])], profile_changes=profile_changes,
                     replace_outline=outline() if with_outline else None, replace_weeks=weeks)
+
+
+# --- a saved plan and a tiny library ------------------------------------------------
+
+DEC = date(2026, 12, 21)  # a Monday
+
+
+def saved_plan():
+    """One 4-week phase from DEC with 2 weeks written, a Monday lift in each."""
+    from datetime import timedelta
+    from src.planner.schema import Macrocycle, Mesocycle, Plan
+    meso = Mesocycle(index=0, cycle_id="m1", name="Sprint base", emphasis="elastic", start=DEC,
+                     end=DEC + timedelta(days=27), goal="g", entry_criteria="e", exit_criteria="x", primes_next=None,
+                     cites=[C])
+    weeks = [week(DEC + timedelta(weeks=n), days=[day(DEC + timedelta(weeks=n), sessions=[session(ex, 4, 5, ("lb", 160.0))])])
+             for n, ex in enumerate(("pause squat", "belt squat"))]
+    return Plan(change_summary="Sprints first.", profile_snapshot=profile(), tendon_track=None, mesocycles=[meso],
+                weeks=weeks, macrocycle=Macrocycle(model="m", template_id="freeform", start=DEC, event_date=None,
+                                                   end="unload", cites=[C]))
+
+
+def write_library(data_dir: Path) -> None:
+    """Two made-up videos of three one-minute chunks each, as the charsplit_matched chunk file."""
+    import json
+    rows = []
+    for video, title in (("vidAAAAAAAA", "Squat Basics"), ("vidBBBBBBBB", "Depth Jumps")):
+        for n, start in enumerate((0, 60, 95) if video == "vidAAAAAAAA" else (0, 60, 120)):
+            cid = f"{video}@{start}#{int(video == 'vidBBBBBBBB' and n == 0)}"
+            rows.append(dict(chunk_id=cid, video_id=video, channel_handle="Synth", channel_name="Synth Channel",
+                             title=title, upload_date="2026-01-01", start=float(start), end=start + 60.0,
+                             url_t=f"https://www.youtube.com/watch?v={video}&t={start}s",
+                             timestamp=f"{start // 60:02d}:{start % 60:02d}", promo_candidate=False, word_count=20,
+                             text=f"{title} part {n} " + " ".join(f"w{i}" for i in range(16))))
+    path = data_dir / "chunks" / "charsplit_matched.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))

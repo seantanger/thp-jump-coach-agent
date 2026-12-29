@@ -38,14 +38,8 @@ def _current_week(program: Program, today: date) -> Week | None:
 def render_week(program: Program, today: date, full: bool = False, sources: dict[str, dict] | None = None) -> str:
     week = _current_week(program, today)
     if week is None:
-        return "No weeks written yet — run `plan next`."
-    meso = program.mesocycles[week.mesocycle_index]
-    weeks_in = math.ceil(((meso.end - meso.start).days + 1) / 7)
-    header = (f"Month {meso.index + 1} of {len(program.mesocycles)} · {meso.emphasis} · "
-              f"Week {(week.start - meso.start).days // 7 + 1} of {weeks_in}")
-    if week.kind != "normal":
-        header += f" · {week.kind} week"
-    lines = [header, ""]
+        return "No weeks written yet: run `plan next`."
+    lines = [week_header(program, week), ""]
     for d in week.days:
         texts = [session_text(s.model_dump(mode="json")) for s in d.sessions] or [d.day_type]
         lines.append(f"{d.date:%a}  " + " · ".join(texts))
@@ -65,7 +59,7 @@ def render_week(program: Program, today: date, full: bool = False, sources: dict
 def week_header(program: Program, week: Week) -> str:
     meso = program.mesocycles[week.mesocycle_index]
     weeks_in = math.ceil(((meso.end - meso.start).days + 1) / 7)
-    return (f"Month {meso.index + 1} of {len(program.mesocycles)} · {meso.emphasis} · "
+    return (f"Phase {meso.index + 1} of {len(program.mesocycles)} · {meso.emphasis} · "
             f"Week {(week.start - meso.start).days // 7 + 1} of {weeks_in}"
             + (f" · {week.kind} week" if week.kind != "normal" else ""))
 
@@ -86,13 +80,13 @@ def week_rows(week: Week) -> list[dict]:
 
 
 def outline_rows(program: Program) -> list[dict]:
-    rows = [{"Month": m.index + 1, "Dates": f"{_day(m.start)} – {_day(m.end)}", "Emphasis": m.emphasis, "Goal": m.goal}
+    rows = [{"Phase": m.index + 1, "Dates": f"{_day(m.start)} – {_day(m.end)}", "Emphasis": m.emphasis, "Goal": m.goal}
             for m in program.mesocycles]
     return rows
 
 
 def render_outline(program: Program, full: bool = False) -> str:
-    lines = [f"Month {m.index + 1} · {_day(m.start)} – {_day(m.end)} · {m.emphasis} · {m.goal}"
+    lines = [f"Phase {m.index + 1} · {_day(m.start)} – {_day(m.end)} · {m.emphasis} · {m.goal}"
              + (f"  [{', '.join(m.cites)}]" if full else "") for m in program.mesocycles]
     if program.tendon_track:
         lines.append(f"Knee: {program.tendon_track.stage_id} (next: {program.tendon_track.gate_to_next})")
@@ -121,7 +115,7 @@ def describe_change(c: Change) -> str:
         return "New plan outline" if c.before is None else "Plan outline changed"
     if c.path.startswith("mesocycles[") and c.path.endswith("]"):
         i = int(c.path[len("mesocycles["):-1])
-        return f"Month {i + 1}: {c.after['emphasis']}" if c.after else f"Month {i + 1} removed"
+        return f"Phase {i + 1}: {c.after['emphasis']}" if c.after else f"Phase {i + 1} removed"
     day = _DAY_PATH.match(c.path)
     if day:  # a whole day added or removed
         on = _day(date.fromisoformat(day["day"]))
@@ -137,41 +131,32 @@ def describe_change(c: Change) -> str:
     return f"{field}: {c.before} → {c.after}"
 
 
+NOTHING_DRAFTED = {
+    "needs_profile": "No profile yet: fill it in on the Plan tab, tell the coach your numbers, or run `plan profile`.",
+    "needs_plan": "No saved plan yet: ask for a new one first.",
+    "plan_complete": "Every phase of the saved plan is written or past: a new plan comes next.",
+    "no_weeks": "No weeks are written from this week on: ask for the next weeks first.",
+    "rejected": "Discarded; nothing saved.",
+    "stale": "The plan changed while this draft was waiting; ask for it again.",
+}
+
+
 def render_proposal(result, full: bool = False) -> str:
-    status = result.status
-    if status == "needs_profile":
-        return "No profile yet — run `plan profile` first."
-    if status == "saved":
+    """A Planner run (run.RunResult) for the athlete, or in full for developers."""
+    if result.status in NOTHING_DRAFTED:
+        return NOTHING_DRAFTED[result.status]
+    if result.status == "saved":
         return f"Saved as version {result.version}."
-    if status == "rejected":
-        return "Discarded; nothing saved."
-    if status == "stale":
-        return "The plan changed while this proposal was waiting; run it again."
-    if status == "declined":
-        return f"Nothing changed: {(result.proposal or {}).get('summary', '')}"
-    if status == "failed":
+    if result.status != "awaiting_approval":
         if not full:
             return (f"Couldn't build a plan that passes the checks ({len(result.failures)} problem(s)). "
                     "Try again, or use --full / Developer view for details.")
-        return "Checks failed:\n" + "\n".join(f"- [{f['check']}] {f['path']}: {f['reason']}" for f in result.failures)
-
-    summary = (result.proposal or {}).get("summary", "")
-    warnings = (result.verifier or {}).get("warnings", [])
+        return "Checks failed:\n" + "\n".join(f"- {f}" for f in result.failures)
     if not full:
         lines = ["What changes:"] + [f"  {describe_change(c)}" for c in result.changes[:MAX_ATHLETE_CHANGES]]
         if len(result.changes) > MAX_ATHLETE_CHANGES:
             lines.append(f"  (+{len(result.changes) - MAX_ATHLETE_CHANGES} more)")
-        lines.append(f"Why: {summary}")
-        if warnings:
-            lines.append(f"⚠ {warnings[0]}")
-        return "\n".join(lines)
-    lines = [f"Proposal for version {result.version}: {summary}", ""]
-    for c in result.changes:
-        lines.append(f"- {c.path}: {json.dumps(c.before)} → {json.dumps(c.after)}")
-    for w in warnings:
-        lines.append(f"⚠ {w}")
-    if result.verifier and result.verifier.get("result"):
-        lines.append("Verifier: " + json.dumps(result.verifier["result"]))
-    if result.trace:
-        lines.append(f"trace {result.trace}")
-    return "\n".join(lines)
+        return "\n".join([*lines, f"Why: {result.summary}"])
+    lines = [f"Draft of version {result.version}: {result.summary}", ""]
+    lines += [f"- {c.path}: {json.dumps(c.before)} → {json.dumps(c.after)}" for c in result.changes]
+    return "\n".join([*lines, f"trace {result.trace}"] if result.trace else lines)

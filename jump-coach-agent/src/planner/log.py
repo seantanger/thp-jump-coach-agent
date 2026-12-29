@@ -9,8 +9,6 @@ from langchain_core.tools import tool
 
 from src.kb.paths import athlete_dir
 
-RECENT = 10  # entries shown in the chat's first message; `read_log` goes further back
-
 
 def _path():
     return athlete_dir() / "log.jsonl"
@@ -47,32 +45,43 @@ def render_log(entries: list[dict]) -> str:
                      for e in entries) or "(empty)"
 
 
-def recent_log(limit: int = RECENT) -> str:
-    """The last entries plus a pointer to the rest, for the chat's and the Planner's first message."""
-    rows = load_log()
-    older = f"\n({len(rows) - limit} earlier entries: use read_log)" if len(rows) > limit else ""
-    return render_log(rows[-limit:]) + older
+def log_since(since: date) -> str:
+    """The entries from a day on, for the Planner."""
+    return render_log([e for e in load_log() if e["date"] >= since.isoformat()])
 
 
 @tool
-def log_workout(day: str, text: str, knee_pain: int | None = None) -> str:
+def log_workout(day: str, text: str, knee_pain: int | None = None, add_to_day: bool = False) -> str:
     """Write down what the athlete says they already did or felt, as they said it. Saved at once; it does not change the plan.
 
     Only for a report of something that happened ("I did 135 today", "knee felt 2/10 after jumps"). Never for a
     question, a request, a hypothetical, to check or test something, or as a placeholder. One call per day reported.
 
+    If the day already has entries, nothing is saved and you get them back. Compare: when the report repeats them, even
+    in other words, tell the athlete it is already logged and ask if they want it logged again. When it adds something,
+    call again with add_to_day=true and only the new part.
+
     Args:
-        day: the date it happened, YYYY-MM-DD (work out "today" or "Saturday" from the date in the first message).
+        day: the date it happened, YYYY-MM-DD (work out "today" or "Saturday" from today's date).
         text: what they did and felt, with their numbers, in one or two sentences.
         knee_pain: knee pain 0-10 if they gave one, else omit.
+        add_to_day: true only after this tool showed you the day's entries, and the report adds something new or the
+            athlete said to log it again.
     """
+    if date.fromisoformat(day) > date.today():
+        raise ValueError(f"{day} is after today ({date.today()}): log only what already happened")
+    logged = [e for e in load_log() if e["date"] == day]
+    if logged and not add_to_day:
+        return (f"NOT saved: {day} already has these entries:\n{render_log(logged)}\nSame thing again: tell the athlete "
+                "it is already logged and ask if they want it logged again. Something new: call again with "
+                "add_to_day=true and only the new part.")
     entry = add_entry(day, text, knee_pain)
     return f"Logged {entry['date']}: {entry['text']}"
 
 
 @tool
 def read_log(since: str | None = None, limit: int = 60) -> str:
-    """Read the athlete's training log further back than the recent entries in the first message.
+    """Read the athlete's training log: what they did and felt, with knee pain 0-10.
 
     Use it for questions over time ("how much have I improved since week 1?", "how has my knee been?").
 

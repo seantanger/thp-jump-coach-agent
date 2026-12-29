@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from src.kb.paths import athlete_dir
-from src.planner.schema import Profile, Program
+from src.planner.schema import Plan, Profile, Program
 
 
 class StaleProgramError(RuntimeError):
@@ -52,3 +53,28 @@ def save_program(program: Program, directory: Path | None = None) -> Path:
     with path.open("x") as f:  # "x": fail rather than overwrite
         f.write(program.model_dump_json(indent=2))
     return path
+
+
+def current_plan(directory: Path | None = None) -> tuple[int, Plan] | None:
+    """The newest saved version as (version, plan)."""
+    program = load_program(None, directory)
+    return program and (program.version, Plan.model_validate(program.model_dump(include=set(Plan.model_fields))))
+
+
+def save_plan(plan: dict, based_on: int | None, directory: Path | None = None) -> int:
+    """Save an approved plan as the next version and return its number. based_on: the version an edit started from
+    (None: a new plan); if a newer one was saved since, saving would undo it, so that is refused."""
+    latest = latest_version(directory)
+    if based_on is not None and based_on != latest:
+        raise StaleProgramError(f"the draft was based on v{based_on} but the latest saved version is v{latest}")
+    save_program(Program(**plan, version=latest + 1, based_on=based_on,
+                         created_at=datetime.now().replace(microsecond=0)), directory)
+    return latest + 1
+
+
+def recent_changes(today: date, directory: Path | None = None) -> str:
+    """The change summaries of the versions saved in the last 4 weeks, oldest first: why days were moved or cleared (a
+    closed gym, travel) outlives the version that did it."""
+    programs = [load_program(v, directory) for v in range(1, latest_version(directory) + 1)]
+    return "\n".join(f"v{p.version} ({p.created_at:%Y-%m-%d}): {p.change_summary}" for p in programs
+                     if p and p.created_at.date() >= today - timedelta(days=28))
