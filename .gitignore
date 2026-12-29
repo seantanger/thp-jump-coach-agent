@@ -4,12 +4,11 @@ __pycache__/
 .DS_Store
 logs/
 
-# Data: only the small hand-made files are committed (templates, eval, cleaning rules, listings, profile, plans).
+# Data: only the small hand-made files are committed (templates, eval, cleaning rules, listings).
 data/raw/
 data/clean/
 data/chunks/
 data/index/
 data/traces/
-data/athlete/checkpoints.sqlite*
-data/athlete/chats.jsonl
+data/athlete/
 .ipynb_checkpoints/

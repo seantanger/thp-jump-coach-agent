@@ -127,7 +127,7 @@ Files, all under `data/`:
 
 | Path | What |
 |---|---|
-| `athlete/profile.json`, `athlete/log.jsonl`, `athlete/program/vNNNN.json` | your profile, log and plan versions |
+| `athlete/profile.json`, `athlete/log.jsonl`, `athlete/program/vNNNN.json` | your profile, log and plan versions (not committed) |
 | `athlete/checkpoints.sqlite`, `athlete/chats.jsonl` | chats and drafts waiting for you (not committed) |
 | `raw/`, `clean/`, `chunks/`, `index/`, `traces/` | transcripts, search data and run traces (not committed) |
 
@@ -139,6 +139,10 @@ uv run pytest      # from jump-coach-agent; no network, no model calls, never yo
 
 This began as a course project (WatSPEED Agentic AI, University of Waterloo): the submission is
 `notebooks/final_submission.ipynb`, at commit `b05b867`. The notebooks describe that version and don't run on this one.
+
+## License
+
+[MIT](LICENSE) for the code. Quotes from the videos (in `data/eval/`) belong to their creators.
 
 ## Reference
 
